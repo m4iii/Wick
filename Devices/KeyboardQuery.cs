@@ -3,7 +3,7 @@ namespace Wick.Devices;
 // One user click or idle check. Publish only the completed counters, never HID data.
 sealed class KeyboardQuery(bool manual)
 {
-    const int RetryMs=1500;
+    const int RetryMs=1500, MaxRequests=3, TimeoutMs=19000;
     public bool Manual { get; }=manual;
     public DateTimeOffset Started { get; }=DateTimeOffset.Now;
     public int Sent { get; private set; }
@@ -40,13 +40,14 @@ sealed class KeyboardQuery(bool manual)
     internal Reading? Poll(Func<bool> allowed,Func<byte[],bool> send,Func<int,byte[]?> receive,Func<long> now)
     {
         byte[] request=[4,0x20,0,0x1a,6];
-        int limit=Manual?3:1;
-        long next=now(), deadline=next+(Manual?19000:12000);
+        // Both modes use the same exchange. The idle guard is checked again
+        // between reads and before each retry, including the 1.5 s boundary.
+        long next=now(), deadline=next+TimeoutMs;
         while(allowed())
         {
             long time=now();
             if(time>=deadline)break;
-            if(Sent<limit && time>=next)
+            if(Sent<MaxRequests && time>=next)
             {
                 if(!send(request))return Radio.Placeholder(false,Link.Busy);
                 Sent++;
@@ -54,7 +55,7 @@ sealed class KeyboardQuery(bool manual)
                 next=time+RetryMs;
             }
             // Keep listening on the same handle between writes and after the last one.
-            long until=Sent<limit?Math.Min(next,deadline):deadline;
+            long until=Sent<MaxRequests?Math.Min(next,deadline):deadline;
             if(time>=until)break;
             if(receive((int)Math.Min(500,until-time)) is not {} report)continue;
             Reports++;

@@ -106,7 +106,10 @@ class Track
 class Preferences
 {
     public bool QueryKeyboardWhenIdle { get; set; }
+    // Earlier versions used this field for the mouse. Keep it as the global default.
     public int IntervalSeconds { get; set; } = 30;
+    public Dictionary<string,int> RefreshIntervals { get; set; } = [];
+    public int RefreshSeconds(string id)=>Math.Clamp(RefreshIntervals.GetValueOrDefault(id,IntervalSeconds),15,3600);
     public int Threshold { get; set; } = 15;
     public int RotationSeconds { get; set; } = 5;
     public bool TrayOnly { get; set; }

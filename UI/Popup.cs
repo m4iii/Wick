@@ -19,7 +19,7 @@ sealed partial class Popup : Form
     public string? Selected;
     public long Opened;
     public bool MenuOpen;
-    int hovered=-1,offset,capacity=PanelArt.DetailRows;
+    int hovered=-1,historySlot=-1,offset,capacity=PanelArt.DetailRows;
     string? pressedRefresh;
     readonly System.Windows.Forms.Timer animation=new(){Interval=30};
     readonly Dictionary<int,float> angles=[];
@@ -46,7 +46,18 @@ sealed partial class Popup : Form
         StartPosition=FormStartPosition.Manual;
         KeyPreview=true;
         animation.Tick+=(_,_)=>{
-            foreach(int row in angles.Keys)Invalidate(ButtonBounds(row));
+            if(angles.Count==1)
+            {
+                foreach(int row in angles.Keys)Invalidate(ButtonBounds(row));
+                return;
+            }
+            // Separate paints keep concurrent spinners from invalidating the
+            // entire list and history chart. OnPaint rebuilds the angle map.
+            foreach(int row in angles.Keys.ToArray())
+            {
+                Invalidate(ButtonBounds(row));
+                Update();
+            }
         };
         VisibleChanged+=(_,_)=>{
             if(!Visible){animation.Stop();angles.Clear();}
@@ -63,7 +74,12 @@ sealed partial class Popup : Form
     }
     protected override void Dispose(bool disposing)
     {
-        if(disposing)animation.Dispose();
+        if(disposing)
+        {
+            animation.Dispose();
+            panelBuffer?.Dispose();
+            buttonBuffer?.Dispose();
+        }
         base.Dispose(disposing);
     }
     protected override void OnHandleCreated(EventArgs e)
@@ -71,6 +87,7 @@ sealed partial class Popup : Form
         base.OnHandleCreated(e);
         int style=2;
         DwmSetWindowAttribute(Handle,33,ref style,4);
+        UpdateBackdrop();
     }
     void Reveal()
     {
@@ -82,7 +99,7 @@ sealed partial class Popup : Form
         anchor=target; Selected=id; Expanded=expanded;
         cover=Rectangle.Empty;
         Opened=Environment.TickCount64;
-        requestedScale=scale; hovered=-1; pressedRefresh=null; week=false; offset=0;
+        requestedScale=scale; hovered=historySlot=-1; pressedRefresh=null; week=false; offset=0;
         Place();
         if(expanded)Reveal();
         if(!Visible)Show();
@@ -155,14 +172,12 @@ sealed partial class Popup : Form
         int buttonOnly=-1;
         for(int i=0;i<capacity && offset+i<Rows.Count;i++)
         {
-            if(Refreshes.Angle(Rows[offset+i].Id,now) is float angle)angles.Add(i,angle);
+            if(Refreshes.Angle(Rows[offset+i].Id,now,Opened) is float angle)angles.Add(i,angle);
             if(e.ClipRectangle==ButtonBounds(i))buttonOnly=i;
         }
         animation.Enabled=Visible && angles.Count>0;
         if(buttonOnly<0)ageAt=DateTimeOffset.Now;
-        Ink.Setup(e.Graphics,zoom);
-        new PanelArt(Palette,Prefs,angles).Paint(e.Graphics,Current,Records.GetValueOrDefault(Current?.Id??""),Rows,
-            Expanded,week,offset,hovered,ageAt,Busy,capacity,buttonOnly);
+        if(!acrylic || !PaintGlass(e,buttonOnly))DrawPanel(e.Graphics,buttonOnly,false);
         base.OnPaint(e);
     }
     internal int Zone(Point p)
@@ -171,9 +186,13 @@ sealed partial class Popup : Form
         if(!Expanded && y is >=10 and <=43 && x is >=301 and <=332)return 2;
         if(Expanded)
         {
-            if(y is >=14 and <=53 && x>=273)return x>=305?3:2;
+            if(y is >=8 and <40 && x is >=273 and <335)return x>=305?3:2;
             if(Current?.Link==Link.DriverMissing && x is >=187 and <=317 && y is >=167 and <=205)return 7;
-            if(Current?.Id!=Devices.DjiMic.RxId && y is >=130 and <=160 && x is >=216 and <=335)return x>=275?6:5;
+            if(Current is {} current && current.Id!=Devices.DjiMic.RxId)
+            {
+                if(PanelArt.DayTab.Contains(x,y))return 5;
+                if(PanelArt.WeekTab.Contains(x,y))return 6;
+            }
         }
         int row=PanelArt.RowAt(Expanded,y,Rows.Count,capacity,offset);
         if(row>=0 && PanelArt.RefreshArea(Expanded,row).Contains(x,y))return PanelArt.RefreshZone(row);
@@ -199,9 +218,11 @@ sealed partial class Popup : Form
         base.OnMouseMove(e);
         int z=Zone(e.Location);
         Cursor=z>0 || z<=-2?Cursors.Hand:Cursors.Default;
-        if(hovered!=z){hovered=z;Invalidate();}
+        int bar=Expanded && z==0 && Current?.Id!=Devices.DjiMic.RxId ?
+            HistoryChart.Hit(e.X/zoom,e.Y/zoom,week):-1;
+        if(hovered!=z || historySlot!=bar){hovered=z;historySlot=bar;Invalidate();}
     }
-    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hovered=-1;Invalidate();}
+    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hovered=historySlot=-1;Invalidate();}
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
@@ -233,7 +254,7 @@ sealed partial class Popup : Form
                 break;
             case 2:Options(-1);break;
             case 3:Hide();break;
-            case 5:case 6:week=z==6;Invalidate();break;
+            case 5:case 6:week=z==6;historySlot=-1;Invalidate();break;
             case 7:EnableMic();break;
             case >=10:
                 int index=RowIndex(z);

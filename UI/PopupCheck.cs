@@ -7,6 +7,7 @@ namespace Wick;
 sealed partial class Popup
 {
     internal bool ExerciseOnly;
+    internal bool Turning(string id)=>Animating && angles.ContainsKey(Rows.FindIndex(r=>r.Id==id)-offset);
 
     // Test the same press/release handlers as a real click without moving the pointer.
     internal void ExerciseClick(Point at,Action? whilePressed=null)
@@ -124,7 +125,7 @@ sealed partial class MonitorApp
             int start=partialPaints;
             await Task.Delay(130);
             int frames=partialPaints-start;
-            if(!panel.Animating || frames<1 || original.SequenceEqual(ButtonPixels(panel.ButtonCenter(id),scale)))
+            if(!panel.Turning(id) || frames<1 || original.SequenceEqual(ButtonPixels(panel.ButtonCenter(id),scale)))
                 throw new InvalidOperationException($"missing refresh animation, frames={frames}");
             notes.Add($"{(panel.Expanded?"detail":"compact")} arrow rotated, {frames} partial paints");
         }
@@ -150,7 +151,7 @@ sealed partial class MonitorApp
             testPoint=new Point(-25000,-25000);
             HoverLeave();
             await Task.Delay(150);
-            if(panel.Visible || strip.Hover || hover.Enabled || nextView!=0)
+            if(panel.Visible || strip.Hover || hover.Enabled || canRefreshAt!=0)
                 throw new InvalidOperationException("brief pass opened a popup or refreshed devices");
             notes.Add("brief pass ignored");
             // Explorer can still be laying out notification icons after a restart.
@@ -171,7 +172,7 @@ sealed partial class MonitorApp
                     $"taskbar boundary mismatch, bounds={b}, tray gap={separation}px");
                 testPoint=new Point(b.Left+b.Width/2,b.Top+b.Height/2);
                 if(!strip.Hit(testPoint.Value))throw new InvalidOperationException("hit target mismatch");
-                long previousRefresh=nextView;
+                long previousRefresh=canRefreshAt;
                 firstPaint=-1;
                 clock.Restart();
                 HoverStart();
@@ -184,7 +185,7 @@ sealed partial class MonitorApp
                 float scale=panel.Width/(float)PanelArt.Width;
                 int HeaderZone(int x,int y)=>panel.Zone(new Point((int)(x*scale),(int)(y*scale)));
                 if(HeaderZone(282,26)!=0 || HeaderZone(316,26)!=2)throw new InvalidOperationException("hover header targets");
-                if(nextView<=previousRefresh || nextView<=Now)throw new InvalidOperationException("hover did not start refresh");
+                if(canRefreshAt<=previousRefresh || canRefreshAt<=Now)throw new InvalidOperationException("hover did not start refresh");
                 notes.Add($"view refresh on opening #{i+1}, previous refresh timer advanced");
                 Point RowCenter(int n)=>new(panel.Width/2,(int)((PanelArt.HoverTop+PanelArt.HoverRow*(n+0.5f))*scale));
                 int visible=Math.Min(rows.Count,(int)Math.Round((panel.Height/scale-PanelArt.HoverTop-PanelArt.HoverPadding)/PanelArt.HoverRow));
@@ -232,9 +233,9 @@ sealed partial class MonitorApp
                     if(i==1)
                     {
                         await Task.Delay(RowRefresh.RepeatMs);
-                        if(panel.Animating || !pixels.SequenceEqual(ButtonPixels(panel.ButtonCenter(refreshed),scale)))
+                        if(panel.Turning(refreshed) || !pixels.SequenceEqual(ButtonPixels(panel.ButtonCenter(refreshed),scale)))
                             throw new InvalidOperationException("cached animation did not return to rest");
-                        if(refreshes.InProgress(refreshed) ||
+                        if(refreshes.ManualPending(refreshed) ||
                             (refreshed==Devices.Radio.KeyboardId && !ReferenceEquals(readings[refreshed],previousReading)))
                             throw new InvalidOperationException("cached click changed keyboard reading or started a query");
                         notes.Add("cached click rotated briefly, retained reading and original expiry");
@@ -260,25 +261,24 @@ sealed partial class MonitorApp
                     int index=visible>1 && rows[0].Id==rotation.Current.Id?1:0;
                     string id=rows[index].Id;
                     testPoint=panel.PointToScreen(RowCenter(index));
-                    long timer=nextView;
+                    long timer=canRefreshAt;
                     await Task.Delay(380);
                     if(!panel.Visible || panel.Expanded)throw new InvalidOperationException("hover list did not stay open");
-                    if(nextView!=timer)throw new InvalidOperationException("redundant refresh on movement");
+                    if(canRefreshAt!=timer)throw new InvalidOperationException("redundant refresh on movement");
                     await Task.Delay(11000);
-                    if(!panel.Visible || nextView<=timer)throw new InvalidOperationException("held hover failed to refresh");
+                    if(!panel.Visible || canRefreshAt!=timer)throw new InvalidOperationException("held hover bypassed device intervals");
                     if(refreshed!=null && prefs.RotationSeconds<=6)
                     {
-                        notes.Add($"elapsed {Now-firstClick} ms, remaining {refreshes.Seconds(refreshed,Now)} s, in progress={refreshes.InProgress(refreshed)}");
+                        notes.Add($"elapsed {Now-firstClick} ms, remaining {refreshes.Seconds(refreshed,Now)} s, in progress={refreshes.ManualPending(refreshed)}");
                         if(refreshes.Locked(refreshed,Now))
                             throw new InvalidOperationException("button did not unlock after 20 seconds");
                     }
                     Capture("all");
-                    notes.Add($"held hover refreshed after {nextView-timer} ms");
-                    timer=nextView;
+                    notes.Add("held hover kept normal polling schedules");
                     index=rows.FindIndex(x=>x.Id==id);
                     panel.ActivateZone(panel.Zone(RowCenter(index)));
                     if(!panel.Visible || !panel.Expanded || panel.Selected!=id)throw new InvalidOperationException("row detail mismatch");
-                    if(nextView!=timer || HeaderZone(255,32)!=0 || HeaderZone(287,32)!=2 || HeaderZone(319,32)!=3)
+                    if(canRefreshAt!=timer || HeaderZone(255,32)!=0 || HeaderZone(287,32)!=2 || HeaderZone(319,32)!=3)
                         throw new InvalidOperationException("unexpected detail action");
                     notes.Add("opened details from hover: "+id);
                     panel.Hide();
@@ -332,8 +332,8 @@ sealed partial class MonitorApp
                     panel.ExerciseClick(pt);
                     await CheckTurn(refreshed,pixels,scale);
                     await Task.Delay(RowRefresh.TurnMs);
-                    if(!refreshes.InProgress(refreshed) &&
-                       (panel.Animating || !pixels.SequenceEqual(ButtonPixels(panel.ButtonCenter(refreshed),scale))))
+                    if(!refreshes.ManualPending(refreshed) &&
+                       (panel.Turning(refreshed) || !pixels.SequenceEqual(ButtonPixels(panel.ButtonCenter(refreshed),scale))))
                         throw new InvalidOperationException("completed refresh did not restore the arrow");
                     if(panel.Selected!=selected || !panel.Expanded || !refreshes.Locked(refreshed,Now))
                         throw new InvalidOperationException("detail refresh navigated away");

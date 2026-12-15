@@ -64,8 +64,9 @@ static class Tests
         Check(!Radio.KeyboardDue(true,false,1,0,()=>true) && !Radio.KeyboardDue(true,true,100,101,()=>true)
             && !Radio.KeyboardDue(true,true,101,101,()=>false),"absent, cooling down or active prevents a keyboard check");
         Check(Radio.IdleMs>=20000 && Radio.KeyboardDue(true,true,101,101,()=>true),"idle-only mode requires long inactivity");
-        Check(Radio.KeyboardDelayMs(0)==120000 && Radio.KeyboardDelayMs(1)==240000 &&
-            Radio.KeyboardDelayMs(8)==960000,"keyboard checks separated by at least two minutes, failures back off");
+        Check(Radio.KeyboardDelayMs(30,0)==30000 && Radio.KeyboardDelayMs(300,0)==300000 &&
+            Radio.KeyboardDelayMs(30,1)==240000 && Radio.KeyboardDelayMs(300,1)==600000 &&
+            Radio.KeyboardDelayMs(15,8)==960000,"idle keyboard honors configured success interval and backs off on missed reports");
         key[8]=54;
         TestKeyboardQuery(Check,key);
         var pausedTrack=new Track();
@@ -102,6 +103,8 @@ static class Tests
         Check(!track.ShouldAlert(mouse,15) && track.ShouldAlert(low,15),"alert rearms after recovery");
         Check(!track.ShouldAlert(low with{Charging=true},15),"suppress while charging");
         var temp=Path.GetFullPath("work/test-data"); Local.Root=temp;
+        TestIntervals(Check,mouse,keyboard,offline);
+        TestKeyboardValidity(Check,mouse,keyboard);
         Local.Save("keyboard.json",pausedTrack);
         var restored=Local.Load<Track>("keyboard.json");
         var historical=restored.Accept(Radio.Placeholder(false,Link.Paused) with {Time=plugged.Time.AddMinutes(2)});
@@ -168,7 +171,9 @@ static class Tests
         Check(!MonitorApp.InHoverGap(anchor,above,new(330,612)) && !MonitorApp.InHoverGap(anchor,above,new(548,590)) &&
             !MonitorApp.InHoverGap(Rectangle.Empty,above,new(284,590)), "leaving sideways or losing the taskbar does not trap the popup");
         TestPopupPlacement(Check);
+        TestHistoryChart(Check);
         TestRowRefresh(Check,mouse,keyboard);
+        TestAutomaticRefresh(Check,mouse,keyboard);
         TestBluetooth(Check,at);
         TestHover(Check,at,mouse,keyboard,offline);
         TestMic(Check,at,mouse,keyboard);
@@ -209,10 +214,20 @@ static class Tests
             return query.Poll(Allowed,Send,Receive,()=>ms);
         }
         check(Run(false,cancelAt:0)==null && writes.Count==0,"no idle write when input has resumed before the query");
-        check(Run(false,cancelAt:2000)==null && writes.Count==1,"idle wait stops without retransmission");
-        check(Run(false,3000,new byte[64]) is {Percent:54,Charging:true} && query.Reports==2 && writes.Count==1,
-            "one idle query tolerates an unrelated report and a delayed response");
-        check(Run(false)?.Link==Link.Stale && writes.Count==1 && ms==12000,"idle mode never retries");
+        check(Run(false,cancelAt:1500)==null && writes.SequenceEqual([0L]),
+            "input at the first retry prevents a second write");
+        check(Run(false,cancelAt:3000)==null && writes.SequenceEqual([0L,1500L]),
+            "input at the second retry prevents a third write");
+        check(Run(false,cancelAt:4000)==null && writes.Count==3 && ms==4000,
+            "idle cancellation during the reply wait is not a timeout");
+        check(Run(false,30,echo)?.Fresh==true && writes.SequenceEqual([0L]),
+            "automatic first reply stops retries");
+        check(Run(false,3000,new byte[64]) is {Percent:54,Charging:true} && query.Reports==2 &&
+            writes.SequenceEqual([0L,1500L]),"reply at a retry boundary avoids another write");
+        check(Run(false,4130) is {Percent:54,Charging:true} && writes.SequenceEqual([0L,1500L,3000L]) &&
+            !query.Manual,"automatic queries use the same request sequence as manual refresh");
+        check(Run(false,18000)?.Fresh==true && writes.Count==3,"late automatic reply accepted without a fourth write");
+        check(Run(false)?.Link==Link.Stale && writes.Count==3 && ms==19000,"same timeout in both modes");
         check(Run(true,30,echo)?.Fresh==true && query.Echoes==1 && writes.SequenceEqual([0L]),
             "first valid manual result after an echo stops retries immediately");
         check(Run(true,1700,invalid)?.Fresh==true && query.Rejected==1 && writes.SequenceEqual([0L,1500L]),
@@ -228,6 +243,176 @@ static class Tests
         check(Run(true,cancelAt:1500)==null && writes.Count==1,"disconnect or shutdown cancels pending writes");
         check(Run(true,failOn:1)?.Link==Link.Busy && writes.Count==1 && query.Sent==0,"stop on initial write failure");
         check(Run(true,failOn:2)?.Link==Link.Busy && writes.Count==2 && query.Sent==1,"stop on failed retry");
+    }
+
+    static void TestIntervals(Action<bool,string> check,Reading mouse,Reading keyboard,Reading offline)
+    {
+        var prefs=System.Text.Json.JsonSerializer.Deserialize<Preferences>("""{"IntervalSeconds":60}""",Local.Json)!;
+        var bt=offline with {Id="bt-test",Percent=90,Link=Link.Live};
+        var tx=new Reading("dji-mini-tx1","DJI Mic Mini TX1",Kind.Microphone,"2.4 GHz",70,false,Link.Live,mouse.Time,Gauge:3);
+        var tx2=tx with {Id="dji-mini-tx2"};
+        Reading[] all=[mouse,keyboard,bt,tx,tx2];
+        var clicks=new RowRefresh();
+        var plan=new RefreshSchedule(prefs,clicks);
+        const long start=90000;
+        check(all.All(r=>plan.Due(r.Id,start) && prefs.RefreshSeconds(r.Id)==60),
+            "old mouse interval becomes global, all devices start with a fresh discovery");
+        foreach(var r in all)plan.Finish(r.Id,start);
+        check(all.All(r=>!plan.Due(r.Id,start+59999) && plan.Due(r.Id,start+60000)),
+            "mouse, idle keyboard, Bluetooth and both transmitters inherit the same interval");
+        prefs.RefreshIntervals[mouse.Id]=60;
+        prefs.RefreshIntervals[tx.Id]=15;
+        prefs.RefreshIntervals[tx2.Id]=300;
+        prefs.RefreshIntervals[bt.Id]=120;
+        prefs.RefreshIntervals[keyboard.Id]=30;
+        prefs.IntervalSeconds=15;
+        check(plan.Next(mouse.Id)==start+60000 && plan.Next(keyboard.Id)==start+30000 &&
+            plan.Next(bt.Id)==start+120000 && plan.Next(tx2.Id)==start+300000,
+            "a pinned interval stays independent even when previously equal to global");
+        check(plan.Accept(tx,tx,start+15000,false) && !plan.Accept(tx2,tx2,start+15000,false) &&
+            !plan.Accept(bt,bt,start+15000,false),"faster shared readings leave slower siblings unchanged");
+        check(plan.Accept(bt,bt with {Link=Link.Offline},start+1,false) &&
+            plan.Accept(offline,bt,start+1,false) && plan.Accept(null,tx,start+1,false),
+            "connection changes bypass a long device interval");
+        check(plan.Accept(bt,bt,start+1000,true) && clicks.Click(bt.Id,start+1000) &&
+            plan.Accept(bt,bt,start+2000,false),"opening a view and explicit refresh can request an early read");
+        clicks.Finish(bt.Id);
+        prefs.RefreshIntervals.Remove(bt.Id);
+        check(!plan.Accept(bt,bt,start+20000,true) && !plan.Due(bt.Id,start+20000) && plan.Due(bt.Id,start+21000),
+            "manual twenty-second cooldown survives switching back to global");
+        prefs.IntervalSeconds=300;
+        check(!plan.Due(bt.Id,start+299999) && plan.Due(bt.Id,start+300000),
+            "following devices use a new global interval without resetting their last poll");
+        check(!Radio.KeyboardDue(true,true,start+30000,plan.Next(keyboard.Id),()=>false) &&
+            Radio.KeyboardDue(true,true,start+30000,plan.Next(keyboard.Id),()=>true) &&
+            !Radio.KeyboardDue(true,true,start+30000,plan.Next(keyboard.Id,1),()=>true),
+            "a per-keyboard interval cannot bypass idle or failure protection");
+        Local.Save("intervals.json",prefs);
+        var restored=Local.Load<Preferences>("intervals.json");
+        check(restored.IntervalSeconds==300 && !restored.RefreshIntervals.ContainsKey(bt.Id) &&
+            restored.RefreshSeconds(mouse.Id)==60 && restored.RefreshSeconds(tx.Id)==15 &&
+            restored.RefreshSeconds(keyboard.Id)==30,"interval selections survive restart");
+
+        prefs.IntervalSeconds=3600;
+        prefs.RefreshIntervals[keyboard.Id]=3600;
+        check(plan.Next(bt.Id)==start+3600000 && plan.Next(mouse.Id)==start+60000 &&
+            !plan.Due(bt.Id,start+3599999) && plan.Due(bt.Id,start+3600000),
+            "global hour does not change pinned devices or refresh a second early");
+        long due=plan.Next(keyboard.Id);
+        check(due==start+3600000 && !Radio.KeyboardDue(true,true,due-1,due,()=>true) &&
+            !Radio.KeyboardDue(true,true,due,due,()=>false) &&
+            Radio.KeyboardDue(true,true,due+20000,due,()=>true),
+            "keyboard interval and idle time are independent gates");
+        foreach(int seconds in new[]{600,900,1800,3600})
+        {
+            prefs.RefreshIntervals[keyboard.Id]=seconds;
+            check(plan.Next(keyboard.Id)==start+seconds*1000L,
+                $"keyboard interval can be set to {seconds}s");
+        }
+        prefs.IntervalSeconds=30;
+        Local.Save("intervals.json",prefs);
+        restored=Local.Load<Preferences>("intervals.json");
+        check(restored.RefreshSeconds(keyboard.Id)==3600 && restored.RefreshSeconds(bt.Id)==30,
+            "hourly keyboard override survives restart without changing global");
+        restored.RefreshIntervals[bt.Id]=0;
+        restored.RefreshIntervals[mouse.Id]=int.MaxValue;
+        check(restored.RefreshSeconds(mouse.Id)==3600 && restored.RefreshSeconds(bt.Id)==15,
+            "invalid device intervals remain bounded by the available options");
+    }
+
+    static void TestKeyboardValidity(Action<bool,string> check,Reading mouse,Reading keyboard)
+    {
+        var prefs=new Preferences();
+        var plan=new RefreshSchedule(prefs,new RowRefresh());
+        var at=keyboard.Time;
+        bool Expired(double seconds)=>plan.KeyboardExpired(keyboard,at.AddSeconds(seconds));
+        foreach(int seconds in new[]{15,30,60,120,300,600,900,1800,3600})
+        {
+            prefs.IntervalSeconds=seconds;
+            check(!Expired(seconds-0.001) && Expired(seconds) && Expired(seconds+1),
+                $"inherited keyboard validity ends at {seconds}s");
+        }
+        prefs.IntervalSeconds=30;
+        prefs.RefreshIntervals[keyboard.Id]=1800;
+        check(!Expired(301) && !Expired(1799) && Expired(1800),
+            "a pinned 30-minute keyboard stays fresh past the old five-minute limit");
+        prefs.IntervalSeconds=3600;
+        check(Expired(1800),"a longer global interval cannot override a pinned keyboard");
+        prefs.RefreshIntervals.Remove(keyboard.Id);
+        check(!Expired(1800) && Expired(3600),"following global reuses the original sample time");
+        prefs.RefreshIntervals[keyboard.Id]=15;
+        check(Expired(15) && !Expired(14.9) && Expired(-1),"short overrides and clock rollback expire correctly");
+        check(!plan.KeyboardExpired(mouse,at.AddDays(1)) &&
+            new[]{Link.Offline,Link.Stale,Link.Busy,Link.WaitForIdle,Link.Paused}.All(state=>
+                !plan.KeyboardExpired(keyboard with {Link=state},at.AddDays(1))),
+            "expiry cannot overwrite another device, an earlier failure or a disconnect");
+        prefs.RefreshIntervals[keyboard.Id]=3600;
+        plan.Finish(keyboard.Id,50000);
+        check(!Expired(961) && plan.Next(keyboard.Id)==3650000 && plan.Next(keyboard.Id,1)==1010000,
+            "hourly validity is independent of the unchanged 16-minute failure retry");
+    }
+
+    static void TestHistoryChart(Action<bool,string> check)
+    {
+        var now=new DateTimeOffset(2026,12,16,1,29,0,TimeSpan.FromHours(8));
+        Sample[] history=[
+            new(now.AddDays(-7).AddTicks(-1),55,false),new(now.AddDays(-7),60,false),
+            new(now.AddHours(-24),90,false),new(now.AddHours(-2),90,false),
+            new(now.AddMinutes(-89),85,false),new(now.AddMinutes(-88),90,false),
+            new(now.AddMinutes(-80),85,false),new(now.AddMinutes(-60),70,false),
+            new(now,0,false),new(now,101,false),new(now.AddTicks(1),100,true)];
+        int[] day=new int[24],week=new int[28];
+        HistoryChart.SelectSamples(history,now,false,day);
+        HistoryChart.SelectSamples(history,now,true,week);
+        check(day[0]==2 && day[22]==6 && day[23]==8 && day.Count(i=>i>=0)==3,
+            "hourly bars use the last valid value across midnight, preserving gaps and true zero");
+        check(week[0]==1 && week[24]==2 && week[27]==8 && week.Count(i=>i>=0)==3,
+            "weekly bars cover exactly seven days, with six hours per bar");
+        HistoryChart.SelectSamples([],now,false,day);
+        check(day.All(i=>i<0),"empty history never invents a zero reading");
+        foreach(bool seven in new[]{false,true})
+        {
+            int count=seven?28:24;
+            check(Enumerable.Range(0,count).All(i=>HistoryChart.Hit(20+(i+.5f)*273/count,170,seven)==i)
+                && HistoryChart.Hit(293,170,seven)==-1 && HistoryChart.Hit(225,120,seven)==-1,
+                $"bar hover follows every column and excludes axis and tabs, week={seven}");
+        }
+    }
+
+    static void TestAutomaticRefresh(Action<bool,string> check,Reading mouse,Reading keyboard)
+    {
+        var clock=new RowRefresh();
+        var plan=new RefreshSchedule(new Preferences {IntervalSeconds=15},clock);
+        var slow=new TaskCompletionSource();
+        const long at=50000;
+        check(clock.Watch(keyboard.Id,at,slow.Task) && clock.Angle(keyboard.Id,at+160)==90 &&
+            clock.Angle(mouse.Id,at+160)==null,"automatic poll turns only its own row");
+        check(!clock.Watch(keyboard.Id,at+100,slow.Task) && clock.Angle(keyboard.Id,at+320)==180,
+            "joining an active read preserves the original animation phase");
+        check(!clock.ManualPending(keyboard.Id) && !clock.Locked(keyboard.Id,at) && clock.Seconds(keyboard.Id,at)==0,
+            "automatic feedback never claims manual privileges or starts a click cooldown");
+        check(clock.Watch(mouse.Id,at,Task.CompletedTask) && clock.Angle(mouse.Id,at+160,at)==90 &&
+            clock.Angle(mouse.Id,at+RowRefresh.TurnMs,at)==null,"a fast automatic result gets one full turn");
+        check(clock.Angle(mouse.Id,at+160,at+50)==null && clock.Angle(keyboard.Id,at+800,at+700)==90,
+            "reopening the panel shows only a still-running background read");
+        plan.Finish(mouse.Id,at);
+        check(plan.Due(mouse.Id,at+15000),"a 15-second poll is not stretched by the manual cooldown");
+        slow.SetResult();
+        check(clock.Angle(keyboard.Id,at+810)==null,"slow automatic animation stops on task completion");
+        var shared=new TaskCompletionSource();
+        check(clock.Watch(mouse.Id,at+900,shared.Task) && clock.Click(mouse.Id,at+950) &&
+            !clock.Watch(mouse.Id,at+970,shared.Task),"manual refresh can join a running poll without losing click state");
+        shared.SetResult();
+        check(clock.ManualPending(mouse.Id) && clock.Angle(mouse.Id,at+1750)==90,
+            "background completion cannot finish a subsequent manual request");
+        clock.Finish(mouse.Id);
+        check(!clock.Watch(mouse.Id,at+2000,Task.CompletedTask) && !clock.Click(mouse.Id,at+2000) &&
+            clock.Angle(mouse.Id,at+2160)==180 && clock.Angle(mouse.Id,at+2320)==null &&
+            !clock.Locked(mouse.Id,at+20950),"short repeat and original 20-second expiry survive overlapping updates");
+        var canceled=new TaskCompletionSource();
+        clock.Watch(keyboard.Id,at+3000,canceled.Task);
+        canceled.SetCanceled();
+        check(clock.Angle(keyboard.Id,at+4000)==null,"canceled background read cannot leave an arrow spinning");
     }
 
     static void TestRowRefresh(Action<bool,string> check,Reading mouse,Reading keyboard)
@@ -267,6 +452,10 @@ static class Tests
         panel.ExerciseClick(new Point(100,key.Y));
         check(opens==1 && requests==2,"remaining row opens detail normally");
         panel.Expanded=true;
+        check(panel.Zone(new Point(246,115))==5 && panel.Zone(new Point(305,115))==6 &&
+            panel.Zone(new Point(305,147))==0,"history tabs match labels and avoid the chart");
+        check(panel.Zone(new Point(288,23))==2 && panel.Zone(new Point(320,23))==3 &&
+            panel.Zone(new Point(320,45))==0,"detail menu and close targets avoid the status line");
         at+=5000;
         panel.ExerciseClick(Center(true,1));
         check(clock.Angle(keyboard.Id,at+RowRefresh.RepeatMs/2)==180 &&
@@ -277,7 +466,7 @@ static class Tests
         panel.ExerciseClick(Center(true,1));
         check(requests==2 && clock.Seconds(keyboard.Id,at)==1 && panel.Selected==mouse.Id,
             "shared cooldown survives view switches and does not change detail selection");
-        check(clock.Angle(keyboard.Id,at)==0 && !clock.InProgress(keyboard.Id),
+        check(clock.Angle(keyboard.Id,at)==0 && !clock.ManualPending(keyboard.Id),
             "another cached click gives feedback without claiming an in-flight query");
         at++;
         check(!clock.Locked(mouse.Id,at),"cooldown expires without a timer tick or repaint");
@@ -285,7 +474,7 @@ static class Tests
         check(requests==3 && last==keyboard.Id && panel.Selected==mouse.Id,"button re-enables exactly at 20s");
         check(clock.Click(mouse.Id,at) && !clock.Click(mouse.Id,at+RowRefresh.TurnMs*2) &&
             clock.Angle(mouse.Id,at+RowRefresh.TurnMs*2+RowRefresh.RepeatMs/2)==270 &&
-            clock.InProgress(mouse.Id),"tap during a pending query adds feedback without starting a second operation");
+            clock.ManualPending(mouse.Id),"tap during a pending query adds feedback without starting a second operation");
         check(clock.Angle(mouse.Id,at+RowRefresh.TurnMs*6+RowRefresh.TurnMs/2)==180 &&
             clock.Angle(keyboard.Id,at+RowRefresh.TurnMs*6)==null,"slow device keeps turning after other queries finish");
         check(!clock.Click(mouse.Id,at+25000),"an outstanding refresh cannot overlap even after timeout");
@@ -437,7 +626,7 @@ static class Tests
                 bool level=false;
                 for(int x=390;x<489 && !level;x++)
                     for(int j=(y+6)*3/2;j<(y+34)*3/2;j++)
-                        if(bmp.GetPixel(x,j).ToArgb()!=theme.Tile.ToArgb()){level=true;break;}
+                        if(bmp.GetPixel(x,j).ToArgb()!=theme.Paper.ToArgb()){level=true;break;}
                 check(level && PanelArt.RowAt(false,y+20,devices.Count,fit,0)==i,
                     $"hover shows and targets row {i} even outside rotation, dark={dark}");
             }
@@ -659,9 +848,11 @@ static class Tests
 
     public static void WriteIcon()
     {
+        // The embedded icon is static. Use the current tray theme for all sizes.
+        bool dark=Ink.SystemDark();
         int[] sizes=[16,20,24,32,40,48,64,128,256];
         var data=sizes.Select(size=>{
-            using var bmp=Ink.Logo(size);
+            using var bmp=Ink.TrayBattery(size,dark);
             using var bytes=new MemoryStream();
             bmp.Save(bytes,ImageFormat.Png);
             return bytes.ToArray();

@@ -33,7 +33,8 @@ static class Radio
         return Placeholder(false,Link.Live) with {Percent=r[8],Charging=r[9] is 1 or 2};
     }
     public const int IdleMs=20000;
-    public static int KeyboardDelayMs(int misses)=>120000<<Math.Clamp(misses,0,3);
+    public static int KeyboardDelayMs(int seconds,int misses)=>misses<=0?seconds*1000:
+        Math.Min(960000,Math.Max(120,seconds)*1000<<Math.Min(misses,3));
     internal static bool KeyboardDue(bool enabled,bool present,long now,long next,Func<bool> idle)
         =>enabled && present && now>=next && idle();
 

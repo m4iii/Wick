@@ -27,6 +27,10 @@ sealed class FluentMenu : ToolStripRenderer, IDisposable
     readonly bool dark;
     readonly Font body,small,number,symbol,chevron;
     readonly Color paper,hover,text,muted,line,accent;
+    // Keep a short crossing delay local to this menu tree. Repeated moves within
+    // one row must not postpone the switch, even with a high-polling-rate mouse.
+    readonly System.Windows.Forms.Timer switchTimer=new(){Interval=60};
+    MenuCommand? pending;
     const TextFormatFlags MeasureFlags=TextFormatFlags.SingleLine|TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix;
     const TextFormatFlags Format=MeasureFlags|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis;
     static int Measure(string caption,Font font)=>
@@ -34,6 +38,7 @@ sealed class FluentMenu : ToolStripRenderer, IDisposable
 
     FluentMenu(bool dark,float scale)
     {
+        switchTimer.Tick+=SwitchSubmenu;
         this.dark=dark;
         this.scale=scale;
         paper=Hex(dark?0x2c2c2c:0xf9f9f9);
@@ -47,6 +52,31 @@ sealed class FluentMenu : ToolStripRenderer, IDisposable
         number=new("Segoe UI",14*scale,FontStyle.Regular,GraphicsUnit.Pixel);
         symbol=new("Segoe Fluent Icons",16*scale,GraphicsUnit.Pixel);
         chevron=new("Segoe Fluent Icons",11*scale,GraphicsUnit.Pixel);
+    }
+    void TrackRow(object? sender,MouseEventArgs e)
+    {
+        if(sender is not MenuCommand {Selected:true,Enabled:true} row || row==pending ||
+            e.Button!=MouseButtons.None || row.Pressed)return;
+        CancelSwitch();
+        if(!row.HasDropDownItems && row.Owner?.Items.OfType<MenuCommand>().Any(c=>c.Pressed)!=true)return;
+        pending=row;
+        row.Owner?.Invalidate();
+        switchTimer.Start();
+    }
+    void CancelSwitch()
+    {
+        switchTimer.Stop();
+        pending=null;
+    }
+    void SwitchSubmenu(object? sender,EventArgs e)
+    {
+        var row=pending;
+        CancelSwitch();
+        if(row is not {IsDisposed:false,Enabled:true,Selected:true,Owner:ToolStripDropDown {Visible:true} parent})return;
+        foreach(var sibling in parent.Items.OfType<MenuCommand>())
+            if(sibling!=row && sibling.Pressed && sibling.HasDropDownItems)sibling.HideDropDown();
+        if(!parent.Visible || row.IsDisposed)return;
+        if(row.HasDropDownItems && !row.Pressed)row.ShowDropDown();
     }
     int Px(float n)=>(int)Math.Round(n*scale,MidpointRounding.AwayFromZero);
     public static void Apply(ContextMenuStrip menu,bool dark,float scale)
@@ -66,9 +96,16 @@ sealed class FluentMenu : ToolStripRenderer, IDisposable
         m.Renderer=this;
         m.Font=body;
         int width=Px(root?292:156);
+        bool branches=m.Items.OfType<MenuCommand>().Any(c=>c.HasDropDownItems);
+        if(branches)m.Closed+=(_,_)=>{if(pending?.Owner==m)CancelSwitch();};
         foreach(ToolStripItem item in m.Items)
         {
             if(item is not MenuCommand cmd)continue;
+            if(branches)
+            {
+                cmd.MouseMove+=TrackRow;
+                cmd.MouseLeave+=(_,_)=>{if(pending==cmd)CancelSwitch();};
+            }
             int label=Measure(cmd.Label,body);
             int value=cmd.Value==null?0:Math.Min(Px(108),Measure(cmd.Value,small))+Px(16);
             int tail=cmd.Device!=null?Px(110):cmd.Toggle?Px(64):cmd.HasDropDownItems?Px(42):Px(20);
@@ -107,7 +144,7 @@ sealed class FluentMenu : ToolStripRenderer, IDisposable
     {
         int w=item.Width,h=item.Height,mid=h/2;
         g.SmoothingMode=SmoothingMode.AntiAlias;
-        bool hot=item.Selected || item.Pressed;
+        bool hot=item.Selected || item.Pressed && pending?.Owner!=item.Owner;
         if(hot)Box(g,hover,Px(5),Px(1),w-Px(10),h-2*Px(1),Px(5));
         void Draw(string label,Font font,Color color,int left,int top,int right,int bottom,TextFormatFlags align=0)
         {
@@ -156,6 +193,7 @@ sealed class FluentMenu : ToolStripRenderer, IDisposable
     }
     public void Dispose()
     {
+        switchTimer.Dispose();
         body.Dispose();small.Dispose();number.Dispose();symbol.Dispose();chevron.Dispose();
     }
 }

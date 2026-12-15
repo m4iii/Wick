@@ -13,13 +13,13 @@ sealed class Ink
     public Ink(bool dark)
     {
         Dark=dark;
-        Paper=Hex(dark?0x1d2128:0xf5f7fa);
-        Tile=Hex(dark?0x282d36:0xffffff);
-        Text=Hex(dark?0xf1f5fa:0x172131);
-        Muted=Hex(dark?0xabb7c6:0x556377);
-        Edge=Hex(dark?0x39414d:0xdde3eb);
-        Accent=Hex(dark?0x89c4ff:0x195fbc);
-        Selected=Hex(dark?0x273f5c:0xe4effe);
+        Paper=Hex(dark?0x2c2c2c:0xf7f7f7);
+        Tile=Hex(dark?0x353535:0xffffff);
+        Text=Hex(dark?0xf5f5f5:0x1b1b1b);
+        Muted=Hex(dark?0xc2c2c2:0x606060);
+        Edge=Hex(dark?0x484848:0xdcdcdc);
+        Accent=Hex(dark?0x60cdff:0x0067c0);
+        Selected=Hex(dark?0x414141:0xeaeaea);
     }
     public static bool SystemDark()
     {
@@ -41,7 +41,7 @@ sealed class Ink
     {
         g.SmoothingMode=SmoothingMode.AntiAlias;
         g.PixelOffsetMode=PixelOffsetMode.HighQuality;
-        g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+        g.TextRenderingHint=TextRenderingHint.AntiAlias;
         g.ScaleTransform(zoom,zoom);
     }
     public static GraphicsPath Round(float x,float y,float w,float h,float radius)
@@ -71,7 +71,8 @@ sealed class Ink
     public static void Label(Graphics g,string text,Color color,float size,float x,float y,float w,float h,
         bool bold=false, StringAlignment align=StringAlignment.Near, bool numeric=false)
     {
-        using Font f=new(numeric?"Segoe UI":"Microsoft YaHei UI",size,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);
+        using Font f=new(numeric?(bold?"Segoe UI Semibold":"Segoe UI"):"Microsoft YaHei UI",size,
+            bold && !numeric?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel);
         using SolidBrush brush=new(color);
         using StringFormat fmt=new(StringFormat.GenericTypographic){ Alignment=align,LineAlignment=StringAlignment.Center,
             Trimming=StringTrimming.EllipsisCharacter, FormatFlags=StringFormatFlags.NoWrap };
@@ -123,19 +124,6 @@ sealed class Ink
         g.DrawPath(pen,cell);
         g.DrawLine(pen,22.5f,10.55f,22.5f,13.45f);
         Box(g,color,4,8.2f,8.2f,7.6f,1.25f);
-        return bmp;
-    }
-    public static Bitmap Logo(int size)
-    {
-        var bmp=Surface(size,size);
-        using var g=Graphics.FromImage(bmp);
-        Setup(g,size/32f);
-        Box(g,Hex(0x172131),0,0,32,32,8);
-        using var cell=Round(5,9,20,14,3);
-        using var pen=new Pen(Hex(0xf2f7fb),2.2f);
-        g.DrawPath(pen,cell);
-        Box(g,Hex(0xf2f7fb),27,13,2,6,1);
-        Box(g,Hex(0x63dbaf),8,12,10,8,1.5f);
         return bmp;
     }
 }
