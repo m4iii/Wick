@@ -1,0 +1,14 @@
+bin/
+obj/
+.build/
+work/
+dist/
+*.user
+.vs/
+*.log
+*.zip
+*.pfx
+.env
+/history.json
+/settings.json
+/status.json

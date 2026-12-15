@@ -1,0 +1,681 @@
+using System.Drawing.Imaging;
+using Wick.Devices;
+
+namespace Wick;
+
+static class Tests
+{
+    public static int Run()
+    {
+        using StreamWriter log=new("work/test.log",false){AutoFlush=true};
+        int n=0;
+        void Check(bool ok,string msg)
+        {
+            if(!ok)throw new InvalidOperationException(msg);
+            n++;
+            log.WriteLine($"OK   {msg}");
+        }
+        var at=new DateTimeOffset(2026,12,15,15,30,0,TimeSpan.FromHours(8));
+        var atk=Convert.FromHexString("0804000000025F000FF0000000000000E9");
+        var mouse=Radio.MouseReply(atk)! with {Time=at};
+        Check(mouse is {Percent:95, Charging:false, Millivolts:4080},"ATK status, voltage and checksum");
+        var order=new List<byte>();
+        var woke=Radio.MousePoll(cmd=>{order.Add(cmd);return cmd==3?new byte[17]:atk;});
+        Check(order.SequenceEqual(new byte[]{3,4}) && woke.Percent==95,"10C9 can return a battery after zero status");
+        Check(!Radio.MousePoll(_=>null).Fresh,"no reply is not zero percent");
+        atk[6]=0;Check(Radio.MouseReply(atk)==null,"reject bad checksum");
+        Check(Radio.MouseReply([])==null,"reject truncated report");
+        byte[] key=new byte[64];
+        Convert.FromHexString("0420001A06").CopyTo(key,0);
+        Check(Radio.KeyReply(key)==null,"ignore Rainy75 echo");
+        key[8]=54;key[9]=1;
+        var keyboard=Radio.KeyReply(key)! with {Time=at};
+        Check(keyboard is { Percent:54,Charging:true },"Rainy75 battery and charge state");
+        Check(keyboard.Age(at.AddSeconds(-1))=="0s 前" && keyboard.Age(at.AddMilliseconds(59999))=="59s 前",
+            "second age floors at zero and stays in seconds through 59.999s");
+        Check(keyboard.Age(at.AddMinutes(1))=="1min 前" && keyboard.Age(at.AddSeconds(3599))=="59min 前",
+            "switch to minutes at 60 seconds");
+        Check(keyboard.Age(at.AddHours(1))=="1h 前" && keyboard.Age(at.AddSeconds(86399))=="23h 前" &&
+            keyboard.Age(at.AddDays(1))=="1天前","hours and day boundaries");
+        Check(keyboard.Age(at.AddDays(7))=="1周前" && keyboard.Age(at.AddMonths(1))=="1个月前" &&
+            keyboard.Age(at.AddYears(1))=="1年前","weeks, calendar months and years");
+        var leap=keyboard with {Time=new DateTimeOffset(2024,1,31,9,0,0,at.Offset)};
+        Check(leap.Age(leap.Time.AddDays(28))=="4周前" && leap.Age(leap.Time.AddDays(29))=="1个月前" &&
+            (keyboard with {Percent=null}).Age(at)=="尚无读数","short month boundary and absent readings");
+        key[1]=0x57;
+        Check(Radio.KeyReply(key) is {Percent:54,Charging:true},"keyboard status with a changed reply checksum");
+        key[4]=3;
+        Check(Radio.KeyReply(key)==null,"do not accept other response lengths");
+        key[4]=6;
+        key[8]=125;
+        Check(Radio.KeyReply(key)==null,"reject out-of-range battery");
+        var offline=new Reading("demo:bt","HUAWEI FreeClip",Kind.Headset,"蓝牙",null,null,Link.Offline,at);
+        var prefs=new Preferences();
+        List<Reading> list=[mouse,keyboard,offline];
+        TestRotation(Check,mouse,keyboard,offline);
+        var unplugged=keyboard with {Charging=false};
+        var change=new Track();
+        change.Accept(unplugged);
+        var plugged=change.Accept(keyboard with {Time=at.AddSeconds(12)});
+        Check(plugged.Charging==true && change.Samples.Count==2 && plugged.State=="正在充电","charge-only update without a percentage change");
+        Check(!change.Accept(unplugged with{Time=at.AddSeconds(24)}).Charging!.Value && change.Samples.Count==3,"unplug at unchanged level");
+        Check(!prefs.QueryKeyboardWhenIdle && !Radio.KeyboardDue(prefs.QueryKeyboardWhenIdle,true,1,0,()=>throw new Exception()),
+            "default never even checks idle time for keyboard polling");
+        Check(!Radio.KeyboardDue(true,false,1,0,()=>true) && !Radio.KeyboardDue(true,true,100,101,()=>true)
+            && !Radio.KeyboardDue(true,true,101,101,()=>false),"absent, cooling down or active prevents a keyboard check");
+        Check(Radio.IdleMs>=20000 && Radio.KeyboardDue(true,true,101,101,()=>true),"idle-only mode requires long inactivity");
+        Check(Radio.KeyboardDelayMs(0)==120000 && Radio.KeyboardDelayMs(1)==240000 &&
+            Radio.KeyboardDelayMs(8)==960000,"keyboard checks separated by at least two minutes, failures back off");
+        key[8]=54;
+        TestKeyboardQuery(Check,key);
+        var pausedTrack=new Track();
+        pausedTrack.Accept(plugged);
+        var paused=pausedTrack.Accept(Radio.Placeholder(false,Link.Paused) with {Time=plugged.Time.AddMinutes(1)});
+        Check(paused is {Link:Link.Paused,Fresh:false,CanRotate:false,Charging:null,Percent:54} &&
+            paused.Time==plugged.Time && pausedTrack.Samples.Count==1,"paused keyboard keeps only a timestamped history value");
+        Check(paused.ShowBolt && paused.Age(plugged.Time.AddMinutes(2))=="上次 · 2min 前" &&
+            pausedTrack.Accept(paused with {Link=Link.Stale}).ShowBolt,"last known charging survives manual mode and a missed reply");
+        Check(paused.Level=="54%" && pausedTrack.Accept(paused with {Link=Link.Offline}) is {ShowBolt:false,Level:"—"},
+            "manual keyboard retains its reading until the receiver disconnects");
+        var unplugTrack=new Track();
+        unplugTrack.Accept(plugged);
+        var noPower=unplugTrack.Accept(unplugged with {Time=plugged.Time.AddMinutes(1)});
+        Check(!noPower.ShowBolt && !unplugTrack.Accept(paused with {Time=noPower.Time.AddMinutes(1)}).ShowBolt,
+            "new unplugged report clears both current and historical bolts");
+        Check(!pausedTrack.ShouldAlert(paused,99) && pausedTrack.Estimate(paused)==null,
+            "paused keyboard cannot cause a warning or estimate");
+        Check(Hid.KeyboardOpens==0 && Hid.KeyboardWrites==0,"offline checks do not touch the keyboard");
+        Track track=new();
+        Check(track.Estimate(mouse)==null,"no prediction on empty history");
+        var first=mouse with {Time=at.AddMinutes(-40),Percent=100};
+        track.Accept(first);
+        track.Accept(mouse with {Time=at.AddMinutes(-20),Percent=97});
+        track.Accept(mouse);
+        Check(track.Estimate(mouse)?.TotalMinutes==760,"estimate from consecutive discharging samples");
+        var stale=track.Accept(Radio.Placeholder(true,Link.Stale) with {Time=at.AddMinutes(1)});
+        Check(stale.Percent==95 && !stale.Fresh && track.Samples.Count==3,"last known value never creates a fresh measurement");
+        Check(track.Estimate(stale)==null,"no estimate when offline");
+        Check(track.Estimate(mouse with {Time=at.AddHours(1)})==null,"no estimate across a time gap");
+        Check(track.Estimate(mouse with {Charging=true})==null,"break on charge-state change");
+        var low=mouse with{Percent=15};
+        Check(track.ShouldAlert(low,15) && !track.ShouldAlert(low,15),"single notification per low-battery event");
+        Check(!track.ShouldAlert(mouse,15) && track.ShouldAlert(low,15),"alert rearms after recovery");
+        Check(!track.ShouldAlert(low with{Charging=true},15),"suppress while charging");
+        var temp=Path.GetFullPath("work/test-data"); Local.Root=temp;
+        Local.Save("keyboard.json",pausedTrack);
+        var restored=Local.Load<Track>("keyboard.json");
+        var historical=restored.Accept(Radio.Placeholder(false,Link.Paused) with {Time=plugged.Time.AddMinutes(2)});
+        Check(historical.ShowBolt && !historical.Fresh && historical.Time==plugged.Time &&
+            restored.Samples.Count==1,"charge marker is restored after restart without creating a new sample");
+        foreach(bool expanded in new[]{false,true})
+        {
+            using var bmp=Ink.Surface(525,PanelArt.Height(expanded,3)*3/2);
+            using var g=Graphics.FromImage(bmp);
+            Ink.Setup(g,1.5f);
+            var renderTime=plugged.Time.AddMinutes(2);
+            new PanelArt(new Ink(true),prefs).Paint(g,historical,restored,
+                [mouse with {Time=renderTime.AddSeconds(-43)},historical,offline],expanded,false,0,-1,renderTime,false);
+            bmp.Save($"work/history-{(expanded?"detail":"compact")}.png",ImageFormat.Png);
+        }
+        Local.Save("history.json",track);
+        Check(Local.Load<Track>("history.json").Last?.Percent==95,"history round-trip");
+        Local.Save("history.json",track);
+        Check(Local.Load<Track>("history.json").Samples.Count==3,"atomic replace");
+        track=new();
+        for(int i=0;i<=288;i++)
+        {
+            double t=i/288d;
+            int level=(int)(t<0.2?74-42*t:t<0.4?65-40*(t-0.2):t<0.55?57+280*(t-0.4):99-9*(t-0.55));
+            track.Accept(mouse with{Percent=level,Time=at.AddMinutes((i-288)*5),Charging=t>=.4 && t<.55});
+        }
+        Check(track.Samples.Count==289,"24-hour chart data");
+        foreach (var theme in new[]{new Ink(false),new Ink(true)})
+        {
+            string id=theme.Dark?"dark":"light";
+            foreach(bool expanded in new[]{false,true})
+            {
+                int h=PanelArt.Height(expanded,list.Count);
+                using var bmp=Ink.Surface(525,(int)(1.5*h));
+                using var g=Graphics.FromImage(bmp);
+                Ink.Setup(g,1.5f);
+                new PanelArt(theme,prefs).Paint(g,mouse,track,list,expanded,false,0,-1,at,false);
+                bmp.Save($"work/{id}-{(expanded?"overview":"hover")}.png",ImageFormat.Png);
+            }
+            using var strip=TaskbarStrip.Draw(mouse,prefs,theme,1.5f,72,true);
+            using var surface=Ink.Surface(strip.Width+32,strip.Height);
+            using var sg=Graphics.FromImage(surface);
+            sg.Clear(theme.Paper);
+            sg.DrawImageUnscaled(strip,16,0);
+            surface.Save($"work/{id}-strip.png",ImageFormat.Png);
+        }
+        using(var bmp=Ink.Surface(525,PanelArt.Height(true,list.Count)*3/2))
+        using(var g=Graphics.FromImage(bmp))
+        {
+            Ink.Setup(g,1.5f);
+            var initial=new Track();
+            initial.Accept(keyboard);
+            new PanelArt(new Ink(false),prefs).Paint(g,keyboard,initial,list,true,false,0,-1,at,false);
+            bmp.Save("work/first.png",ImageFormat.Png);
+        }
+        Check(true,"render hover, overview, first reading, taskbar at 150%");
+        var anchor=new Rectangle(240,600,88,72);
+        var above=new Rectangle(22,147,525,441);
+        var below=new Rectangle(22,684,525,441);
+        Check(MonitorApp.InHoverGap(anchor,above,new(284,588)) && MonitorApp.InHoverGap(anchor,above,new(284,599)),
+            "slow movement across the scaled gap to the list is supported");
+        Check(MonitorApp.InHoverGap(anchor,below,new(284,680)) && !MonitorApp.InHoverGap(anchor,below,new(284,684)),
+            "top taskbar gap ends at the list");
+        Check(!MonitorApp.InHoverGap(anchor,above,new(330,612)) && !MonitorApp.InHoverGap(anchor,above,new(548,590)) &&
+            !MonitorApp.InHoverGap(Rectangle.Empty,above,new(284,590)), "leaving sideways or losing the taskbar does not trap the popup");
+        TestPopupPlacement(Check);
+        TestRowRefresh(Check,mouse,keyboard);
+        TestBluetooth(Check,at);
+        TestHover(Check,at,mouse,keyboard,offline);
+        TestMic(Check,at,mouse,keyboard);
+        log.WriteLine($"{n} checks passed");
+        return 0;
+    }
+
+    static void TestKeyboardQuery(Action<bool,string> check,byte[] key)
+    {
+        byte[] request=Convert.FromHexString("0420001A06");
+        byte[] echo=new byte[64];
+        request.CopyTo(echo,0);
+        var invalid=(byte[])key.Clone();
+        invalid[8]=125;
+        long ms=0;
+        List<long> writes=[];
+        KeyboardQuery query=new(false);
+        Reading? Run(bool manual,int replyAt=int.MaxValue,byte[]? first=null,
+            int cancelAt=int.MaxValue,int failOn=0)
+        {
+            ms=0;
+            writes.Clear();
+            query=new(manual);
+            bool Allowed()=>Radio.KeyboardAllowed(manual,new CancellationToken(manual && ms>=cancelAt),
+                ()=>manual ? throw new Exception("manual query checked idle time") : ms<cancelAt);
+            bool Send(byte[] frame)
+            {
+                writes.Add(ms);
+                return frame.AsSpan().SequenceEqual(request) && writes.Count!=failOn;
+            }
+            byte[]? Receive(int wait)
+            {
+                if(wait is <=0 or >500)throw new Exception("invalid read timeout");
+                if(first!=null && ms==0){ms=1;return first;}
+                ms=Math.Min(ms+wait,replyAt);
+                return ms==replyAt?key:null;
+            }
+            return query.Poll(Allowed,Send,Receive,()=>ms);
+        }
+        check(Run(false,cancelAt:0)==null && writes.Count==0,"no idle write when input has resumed before the query");
+        check(Run(false,cancelAt:2000)==null && writes.Count==1,"idle wait stops without retransmission");
+        check(Run(false,3000,new byte[64]) is {Percent:54,Charging:true} && query.Reports==2 && writes.Count==1,
+            "one idle query tolerates an unrelated report and a delayed response");
+        check(Run(false)?.Link==Link.Stale && writes.Count==1 && ms==12000,"idle mode never retries");
+        check(Run(true,30,echo)?.Fresh==true && query.Echoes==1 && writes.SequenceEqual([0L]),
+            "first valid manual result after an echo stops retries immediately");
+        check(Run(true,1700,invalid)?.Fresh==true && query.Rejected==1 && writes.SequenceEqual([0L,1500L]),
+            "valid response to second request suppresses third write");
+        check(Run(true,4130) is {Percent:54,Charging:true} && writes.SequenceEqual([0L,1500L,3000L]) && ms==4130,
+            "Rainy75 manual response at 4.13 seconds works during input");
+        check(Run(true,18000)?.Fresh==true && writes.Count==3,"late response is accepted without a fourth write");
+        check(Run(true)?.Link==Link.Stale && query.Reports==0 && query.Sent==3 && writes.Count==3 &&
+            ms==19000 && ms<RowRefresh.CooldownMs,"silent receiver times out within the click cooldown");
+        check(Run(true,first:echo)?.Link==Link.EchoOnly && query.Echoes==1,"echo alone is not a battery value");
+        check(Run(true,first:invalid)?.Link==Link.InvalidBattery && query.Rejected==1,"identify rejected battery data");
+        check(Run(true,first:new byte[64])?.Link==Link.NoStatus,"unrelated reports are not battery replies");
+        check(Run(true,cancelAt:1500)==null && writes.Count==1,"disconnect or shutdown cancels pending writes");
+        check(Run(true,failOn:1)?.Link==Link.Busy && writes.Count==1 && query.Sent==0,"stop on initial write failure");
+        check(Run(true,failOn:2)?.Link==Link.Busy && writes.Count==2 && query.Sent==1,"stop on failed retry");
+    }
+
+    static void TestRowRefresh(Action<bool,string> check,Reading mouse,Reading keyboard)
+    {
+        var clock=new RowRefresh();
+        long at=50000;
+        int opens=0,requests=0;
+        string last="";
+        using var panel=new Popup {
+            Prefs=new(),Palette=new Ink(false),Rows=[mouse,keyboard],Selected=mouse.Id,Refreshes=clock,
+            Details=_=>opens++,UpdateNow=()=>throw new Exception("global refresh"),
+            EnableMic=()=>throw new Exception(),Options=_=>throw new Exception(),
+            RefreshDevice=r=>{
+                if(!clock.Click(r.Id,at))return;
+                requests++;
+                last=r.Id;
+                clock.Finish(r.Id);
+            }
+        };
+        static Point Center(bool full,int row)
+        {
+            var rect=PanelArt.RefreshArea(full,row);
+            return new(rect.Left+15,rect.Top+15);
+        }
+        Point key=Center(false,1);
+        panel.ExerciseClick(key,()=>panel.Rows.Reverse());
+        check(requests==0 && opens==0,"row reorder during press cannot target a different receiver");
+        panel.Rows.Reverse();
+        panel.ExerciseClick(key);
+        check(clock.Angle(mouse.Id,at)==null && clock.Angle(keyboard.Id,at+RowRefresh.TurnMs/4)==90 &&
+            clock.Angle(keyboard.Id,at+RowRefresh.TurnMs)==null,"only clicked row turns once on an immediate result");
+        panel.ExerciseClick(key);
+        check(requests==1 && opens==0 && last==keyboard.Id && clock.Seconds(keyboard.Id,at)==20,
+            "double click dispatches exactly one keyboard refresh without opening details");
+        panel.ExerciseClick(Center(false,0));
+        check(requests==2 && last==mouse.Id,"separate mouse refresh still works during keyboard cooldown");
+        panel.ExerciseClick(new Point(100,key.Y));
+        check(opens==1 && requests==2,"remaining row opens detail normally");
+        panel.Expanded=true;
+        at+=5000;
+        panel.ExerciseClick(Center(true,1));
+        check(clock.Angle(keyboard.Id,at+RowRefresh.RepeatMs/2)==180 &&
+            clock.Angle(keyboard.Id,at+RowRefresh.RepeatMs)==null && RowRefresh.RepeatMs<RowRefresh.TurnMs &&
+            clock.Angle(mouse.Id,at)==null && requests==2 && clock.Seconds(keyboard.Id,at)==15,
+            "cached click turns only the clicked arrow briefly without a new read or extended expiry");
+        at+=14999;
+        panel.ExerciseClick(Center(true,1));
+        check(requests==2 && clock.Seconds(keyboard.Id,at)==1 && panel.Selected==mouse.Id,
+            "shared cooldown survives view switches and does not change detail selection");
+        check(clock.Angle(keyboard.Id,at)==0 && !clock.InProgress(keyboard.Id),
+            "another cached click gives feedback without claiming an in-flight query");
+        at++;
+        check(!clock.Locked(mouse.Id,at),"cooldown expires without a timer tick or repaint");
+        panel.ExerciseClick(Center(true,1));
+        check(requests==3 && last==keyboard.Id && panel.Selected==mouse.Id,"button re-enables exactly at 20s");
+        check(clock.Click(mouse.Id,at) && !clock.Click(mouse.Id,at+RowRefresh.TurnMs*2) &&
+            clock.Angle(mouse.Id,at+RowRefresh.TurnMs*2+RowRefresh.RepeatMs/2)==270 &&
+            clock.InProgress(mouse.Id),"tap during a pending query adds feedback without starting a second operation");
+        check(clock.Angle(mouse.Id,at+RowRefresh.TurnMs*6+RowRefresh.TurnMs/2)==180 &&
+            clock.Angle(keyboard.Id,at+RowRefresh.TurnMs*6)==null,"slow device keeps turning after other queries finish");
+        check(!clock.Click(mouse.Id,at+25000),"an outstanding refresh cannot overlap even after timeout");
+        clock.Finish(mouse.Id);
+        check(clock.Angle(mouse.Id,at+25000+RowRefresh.RepeatMs)==null && !clock.Locked(mouse.Id,at+25000),
+            "brief repeat animation never keeps a completed request locked");
+        check(Radio.KeyboardAllowed(true,CancellationToken.None,()=>throw new Exception()) &&
+            !Radio.KeyboardAllowed(false,CancellationToken.None,()=>false) &&
+            !Radio.KeyboardAllowed(true,new CancellationToken(true),()=>true),"only explicit keyboard requests may bypass idle, never cancellation");
+        check(Hid.KeyboardWrites==0 && Hid.KeyboardOpens==0,"button tests never open the real keyboard");
+    }
+
+    static void TestBluetooth(Action<bool,string> check,DateTimeOffset now)
+    {
+        const ulong address=0x1122334455AA;
+        check(Bluetooth.AddressOf(@"bthenum\Dev_1122334455aA\dummy")==address &&
+            Bluetooth.AddressOf(@"BTHLE\DEV_1122334455AA\dummy")==null &&
+            Bluetooth.AddressOf(@"BTHENUM\DEV_1122334455ZZ\dummy")==null,"classic device address parsing excludes LE and invalid keys");
+        var root=new Bluetooth.Node("bt-a","HUAWEI FreeClip",true,address,true,null);
+        var ag=new Bluetooth.Node("bt-a","HUAWEI FreeClip Hands-Free AG",false,null,false,90);
+        Dictionary<ulong,bool> connected=new(){[address]=true};
+        var headset=Bluetooth.Resolve([ag,root],connected,now).Single();
+        check(headset is {Id:"bt-a",Name:"HUAWEI FreeClip",Kind:Kind.Headset,Percent:90,Fresh:true,CanRotate:true},
+            "connected FreeClip gets 90 percent from inactive Hands-Free AG");
+        check(Bluetooth.Resolve([root,ag],connected,now).Single()==headset,"battery lookup independent of service order");
+        check(Bluetooth.Resolve([root with {Connected=false},ag],connected,now).Single()==headset,
+            "connected device wins over false node flags");
+        var disconnected=Bluetooth.Resolve([root,ag with {Connected=true}],new(){[address]=false},now).Single();
+        check(disconnected is {Percent:null,Link:Link.Offline,CanRotate:false},
+            "disconnected headphones do not publish cached 90 percent as live");
+        var track=new Track();
+        track.Accept(headset);
+        var last=track.Accept(disconnected with {Time=now.AddMinutes(1)});
+        check(!last.Fresh && !last.CanRotate && last.Time==now && !track.ShouldAlert(last,95) && track.Samples.Count==1,
+            "disconnected history keeps the last timestamp and never triggers alerts");
+        check(last is {State:"未连接",Level:"—",DisplayPercent:null} && last.Age(now.AddMinutes(18))=="上次 · 18min 前" &&
+            track.Last==headset && track.Samples.Single().Percent==90,
+            "FreeClip hides cached 90 percent in every current gauge but keeps the timestamp and history");
+        check(track.Accept(headset with {Time=now.AddMinutes(19),Percent=0}) is {Level:"0%",DisplayPercent:0,CanRotate:true},
+            "reconnecting restores the reported level, including a real zero");
+        check(Bluetooth.Resolve([root,ag],[],now).Single().Fresh &&
+            !Bluetooth.Resolve([root with {Connected=false},ag with {Connected=true}],[],now).Single().Fresh,
+            "fallback uses device root before service state");
+        var other=Bluetooth.Resolve([root,ag,root with {Key="bt-b",Address=address+1},ag with {Key="bt-b",Percent=15}],
+            new(){[address]=true,[address+1]=false},now);
+        check(other.Count==2 && other.Single(r=>r.Fresh).Percent==90 && other.Single(r=>!r.Fresh).Id=="bt-b",
+            "same display name cannot merge separate containers");
+        check(Bluetooth.Resolve([root,ag with {Percent=101}],connected,now).Count==0 &&
+            Bluetooth.Resolve([root,ag with {Percent=0}],connected,now).Single().Percent==0,
+            "reject invalid Bluetooth values and preserve zero");
+        check(Bluetooth.Resolve([ag with {Connected=true}],[],now).Single().Fresh &&
+            !Bluetooth.Resolve([ag with {Connected=null}],[],now).Single().Fresh,"service-only nodes need a real link flag");
+        check(Bluetooth.Resolve([root with {Address=null},ag],new(){[address]=false},now).Single().Fresh,
+            "classic radio lookup does not disconnect a low energy device");
+    }
+
+    static void TestPopupPlacement(Action<bool,string> check)
+    {
+        // The 150% screenshot has a 525 x 441 Wick list and a 540 x 604 shell flyout.
+        var work=new Rectangle(6,6,3828,2076);
+        var list=new Rectangle(3048,1635,525,441);
+        var bluetooth=new Rectangle(3282,1466,540,604);
+        var moved=PopupPlacement.Avoid(list,work,bluetooth,12);
+        check(moved==new Rectangle(2745,1635,525,441) && !moved.IntersectsWith(bluetooth),
+            "Bluetooth overlap at 150% moves left by 303px with a 12px margin");
+        check(PopupPlacement.Avoid(list,work,Rectangle.Empty,12)==list &&
+            PopupPlacement.Avoid(list,work,new(0,0,300,300),12)==list,
+            "ordinary hover keeps the original placement");
+        check(PopupPlacement.Avoid(new(30,1600,525,441),work,new(0,1400,550,650),12).Left==562,
+            "move right when the flyout is at the left edge");
+        var portrait=new Rectangle(0,0,840,1600);
+        check(PopupPlacement.Avoid(new(300,1100,525,441),portrait,new(280,870,550,670),12).Bottom==858,
+            "narrow screen uses free space above the obstruction");
+        check(PopupPlacement.Avoid(list,work,work,12)==list,"no offscreen move if no placement fits");
+        var target=new Rectangle(3266,2088,88,72);
+        check(MonitorApp.InHoverGap(target,moved,new(3310,2080)) &&
+            MonitorApp.InHoverGap(target,new(2700,1635,525,441),new(3240,2110)) &&
+            !MonitorApp.InHoverGap(target,moved,new(3355,2080)), "cross a shifted popup gap without trapping the pointer on the tray");
+    }
+
+    static byte[] DevicePixels(Bitmap bitmap,int right)
+    {
+        int x1=right,y1=bitmap.Height,x2=-1,y2=-1;
+        for(int y=0;y<bitmap.Height;y++)
+        for(int x=0;x<right;x++)
+        {
+            if(bitmap.GetPixel(x,y).A<=1)continue;
+            x1=Math.Min(x1,x);x2=Math.Max(x2,x);
+            y1=Math.Min(y1,y);y2=Math.Max(y2,y);
+        }
+        if(x2<0)throw new InvalidOperationException("missing device glyph");
+        var bytes=new List<byte>{(byte)(x2-x1+1),(byte)(y2-y1+1)};
+        for(int y=y1;y<=y2;y++)
+            for(int x=x1;x<=x2;x++)bytes.Add(bitmap.GetPixel(x,y).A);
+        return bytes.ToArray();
+    }
+    static void CheckSymbols(Action<bool,string> check,Ink theme,Preferences prefs,List<Reading> devices)
+    {
+        foreach(float scale in new[]{1f,1.25f,1.5f,2f})
+        {
+            int px=(int)(16*scale);
+            using var tray=Ink.TrayBattery(px,theme.Dark);
+            var fill=tray.GetPixel(px/3,px/2);
+            check(fill.A>235 && (fill.R>190)==theme.Dark && tray.GetPixel(0,0).A==0 &&
+                tray.GetPixel(px*2/3,px/2).A==0,$"transparent C tray and contrasting fill, {px}px dark={theme.Dark}");
+            foreach(var d in devices)
+            {
+                var layout=new StripArt(d,scale,theme.Dark);
+                using var strip=layout.Paint(d,prefs,theme,3*px,false);
+                using var panel=Ink.Surface(3*px,3*px);
+                using var g=Graphics.FromImage(panel);
+                g.Clear(Color.FromArgb(1,0,0,0));
+                Ink.Setup(g,scale);
+                StripArt.DrawDevice(g,d,theme.Text,theme.Dark,24,24);
+                check(DevicePixels(strip,layout.LevelLeft).SequenceEqual(DevicePixels(panel,panel.Width)),
+                    $"matching taskbar and panel glyph pixels for {d.Kind}, {px}px dark={theme.Dark}");
+            }
+        }
+    }
+    static void TestHover(Action<bool,string> check,DateTimeOffset now,Reading mouse,Reading keyboard,Reading offline)
+    {
+        var mic=new Reading("dji-mini-tx1","DJI Mic Mini TX1",Kind.Microphone,"2.4 GHz",55,false,Link.Live,now,Gauge:4);
+        var low=mouse with {Percent=10};
+        List<Reading> devices=[low,keyboard,mic,offline];
+        var prefs=new Preferences();
+        prefs.Hidden.Add(mic.Id);
+        var run=new DeviceRotation(prefs);
+        run.Update(devices,0);
+        check(run.LowOnly && run.Queue.Single()==low.Id,"hover fixture with low-only rotation");
+        var fit=PanelArt.Capacity(false,1000,1.5f);
+        check(fit>=7 && PanelArt.Height(false,7,fit)>PanelArt.Height(false,4,fit),"hover grows beyond four devices");
+        check(PanelArt.Height(false,25,fit)*1.5<=1000 &&
+            PanelArt.RowAt(false,PanelArt.HoverTop+fit*PanelArt.HoverRow,25,fit,0)==-1,
+            "large lists fit the screen and clipped rows are not clickable");
+        check(PanelArt.RowAt(false,PanelArt.HoverTop-1,4,fit,0)==-1 &&
+            PanelArt.RowAt(false,PanelArt.HoverTop+PanelArt.HoverRow-2,4,fit,0)==-1,
+            "hover header and gaps are not device targets");
+        foreach(bool dark in new[]{false,true})
+        {
+            var theme=new Ink(dark);
+            CheckSymbols(check,theme,prefs,devices);
+            using var bmp=Ink.Surface(525,PanelArt.Height(false,devices.Count)*3/2);
+            using var g=Graphics.FromImage(bmp);
+            Ink.Setup(g,1.5f);
+            new PanelArt(theme,prefs).Paint(g,low,null,devices,false,false,0,-1,now,false);
+            for(int i=0;i<devices.Count;i++)
+            {
+                int y=PanelArt.HoverTop+i*PanelArt.HoverRow;
+                bool level=false;
+                for(int x=390;x<489 && !level;x++)
+                    for(int j=(y+6)*3/2;j<(y+34)*3/2;j++)
+                        if(bmp.GetPixel(x,j).ToArgb()!=theme.Tile.ToArgb()){level=true;break;}
+                check(level && PanelArt.RowAt(false,y+20,devices.Count,fit,0)==i,
+                    $"hover shows and targets row {i} even outside rotation, dark={dark}");
+            }
+            bmp.Save($"work/{(dark?"dark":"light")}-all.png",ImageFormat.Png);
+        }
+    }
+
+    static void TestRotation(Action<bool,string> check,Reading mouse,Reading keyboard,Reading offline)
+    {
+        var prefs=new Preferences();
+        var run=new DeviceRotation(prefs);
+        var mic=new Reading("dji-mini-tx1","DJI Mic Mini TX1",Kind.Microphone,"2.4 GHz",70,false,Link.Live,mouse.Time,Gauge:3);
+        var empty=DjiMic.Receiver(Link.DriverMissing,mouse.Time);
+        run.Update([mouse,keyboard,mic,offline,empty],0);
+        check(!run.LowOnly && run.Current==mouse && run.Queue.Count()==3,"rotate valid batteries only");
+        run.Update([mouse with{Percent=91},keyboard,mic],4500);
+        run.Tick(5000,false);
+        check(run.Current==keyboard,"a poll does not reset the rotation clock");
+        run.Tick(11000,true);
+        check(run.Current==keyboard,"hover freezes selection");
+        run.Tick(16000,false);
+        check(run.Current==mic,"resume on next interval");
+        run.Tick(21000,false);
+        check(run.Current?.Id==mouse.Id,"healthy list wraps");
+        var low1=keyboard with {Charging=false,Percent=15};
+        var low2=mic with {Percent=5};
+        run.Update([mouse,low1,low2],21200);
+        check(run.LowOnly && run.Current==low1 && run.Queue.Count()==2,"low list takes over including exact threshold");
+        run.Tick(26200,false);
+        check(run.Current==low2,"rotate between low devices only");
+        run.Tick(31200,false);
+        check(run.Current==low1,"skip healthy devices on wrap");
+        run.Update([mouse,keyboard,low2],31300);
+        run.Tick(42000,false);
+        check(run.Current==low2 && run.Queue.Count()==1,"one low stays visible");
+        run.Update([mouse,keyboard,mic],43000);
+        check(!run.LowOnly && run.Current==mic && run.Queue.Count()==3,"restore normal queue after recovery");
+        prefs.Thresholds[keyboard.Id]=30;
+        run.Update([mouse,low1 with{Percent=28},mic],44000);
+        check(run.LowOnly && run.Current?.Percent==28,"per-device threshold wins");
+        prefs.Hidden.Add(keyboard.Id);
+        run.Update([mouse,low1,low2 with {Link=Link.Stale}],45000);
+        check(!run.LowOnly && run.Current==mouse,"hidden or stale low battery never blocks rotation");
+        run.Update([empty,offline,low1],46000);
+        check(run.Current==null && !run.Queue.Any(),"no placeholder in the taskbar");
+        var seven=Enumerable.Range(0,7).Select(i=>mouse with {Id=i.ToString()}).ToArray();
+        run.Update(seven,47000);
+        for(int i=1;i<7;i++)run.Tick(47000+i*5000,false);
+        check(run.Current==seven[6],"no five-device limit");
+        prefs.Threshold=0;
+        run.Update([mouse with {Percent=0},mic],80000);
+        check(run.LowOnly && run.Current?.Percent==0,"zero percent and disabled notifications");
+
+        int remainder=0;
+        int Wheel(int delta)=>TaskbarStrip.WheelSteps((nint)((delta<<16)|4),ref remainder);
+        check(Wheel(60)==0 && Wheel(60)==-1 && Wheel(-120)==1 && Wheel(240)==-2 && remainder==0,
+            "wheel decodes signed deltas, fractional and multi-notch input independently of modifier flags");
+        var scroll=new DeviceRotation(new Preferences());
+        check(!scroll.Step(1,0),"wheel ignores an empty queue");
+        scroll.Update([mouse,keyboard,mic,offline,empty],0);
+        check(scroll.Step(Wheel(120),100) && scroll.Current==mic && scroll.Step(Wheel(-120),200) && scroll.Current==mouse,
+            "wheel up goes to previous, down goes to next and both wrap past unavailable rows");
+        check(scroll.Step(Wheel(-240),300) && scroll.Current==mic && scroll.Step(Wheel(240),400) && scroll.Current==mouse,
+            "multiple notches move multiple places");
+        scroll.Tick(5000,false);
+        check(scroll.Current==mouse,"manual switch restarts the full automatic rotation interval");
+        scroll.Update([mouse,low1,low2],6000);
+        check(scroll.Step(-1,6100) && scroll.Current==low2 && scroll.Step(-1,6200) && scroll.Current==low1,
+            "manual scrolling stays inside low-battery group");
+        scroll.Update([mouse,low2],6300);
+        check(!scroll.Step(1,6400) && scroll.Current==low2,"one available device stays in place on wheel input");
+    }
+
+    static void RenderRotation(Ink ink,Preferences prefs,string theme,Action<bool,string> check,Reading[] devices)
+    {
+        foreach(float scale in new[]{1f,1.25f,1.5f,2f})
+        {
+            int h=(int)(48*scale);
+            int Px(int n)=>(int)Math.Round(n*scale,MidpointRounding.AwayFromZero);
+            int width=devices.Max(d=>new StripArt(d,scale,ink.Dark).Width)+Px(16);
+            using var sample=Ink.Surface(width,h*devices.Length);
+            using var gfx=Graphics.FromImage(sample);
+            gfx.Clear(ink.Paper);
+            var centers=new List<float>();
+            for(int i=0;i<devices.Length;i++)
+            {
+                var layout=new StripArt(devices[i],scale,ink.Dark);
+                using var strip=layout.Paint(devices[i],prefs,ink,h,false);
+                gfx.DrawImageUnscaled(strip,width-strip.Width-StripArt.TrayGap(scale),h*i);
+                float Center(int left,int right)
+                {
+                    int start=h,end=-1;
+                    for(int x=left;x<right;x++)
+                        for(int y=0;y<h;y++)
+                            if(strip.GetPixel(x,y).A>1){start=Math.Min(y,start);end=Math.Max(end,y);}
+                    if(end<start)throw new InvalidOperationException("empty icon or level");
+                    return (start+end+1)/2f;
+                }
+                centers.Add(Center(0,layout.LevelLeft));
+                centers.Add(Center(layout.LevelLeft,layout.LevelRight));
+                if(strip.Width!=layout.Width)throw new InvalidOperationException("measurement mismatch");
+            }
+            check(centers.All(c=>Math.Abs(c-h/2f)<=1.5f),$"aligned icons and percentage labels {theme} {scale*100}%");
+            var charging=devices.First(d=>d.Kind==Kind.Keyboard) with {Charging=true,Percent=79};
+            using var hot=TaskbarStrip.Draw(charging,prefs,ink,scale,h,true);
+            using var cold=TaskbarStrip.Draw(charging,prefs,ink,scale,h,false);
+            using var plain=TaskbarStrip.Draw(charging with {Charging=false},prefs,ink,scale,h,false);
+            (int left,int right) Edges(Bitmap picture,int from,int to)
+            {
+                int left=picture.Width,right=-1;
+                for(int x=from;x<to;x++)
+                    for(int y=0;y<h;y++)
+                        if(picture.GetPixel(x,y).A>1)
+                        {
+                            left=Math.Min(left,x);
+                            right=Math.Max(right,x);
+                            break;
+                        }
+                return (left,right);
+            }
+            var parts=new StripArt(charging,scale,ink.Dark);
+            var key=Edges(cold,0,parts.LevelLeft);
+            var level=Edges(cold,parts.LevelLeft,parts.LevelRight);
+            var bolt=Edges(cold,parts.LevelRight,cold.Width);
+            check(key.left==Px(8) && cold.Width-1-bolt.right==Px(8) &&
+                  level.left-key.right-1==Px(5) && bolt.left-level.right-1==Px(2) &&
+                  hot.Size==cold.Size && StripArt.TrayGap(scale)==(int)(2*scale),
+                  $"BatteryHub 2.9 spacing {theme} {scale*100}%: {key.left}/{level.left-key.right-1}/{bolt.left-level.right-1}/{cold.Width-1-bolt.right}, tray {StripArt.TrayGap(scale)}");
+            check(plain.Width==parts.LevelRight+Px(8) && cold.Width>plain.Width &&
+                  plain.Width-1-Edges(plain,0,plain.Width).right==Px(8),
+                  $"no unused bolt column {theme} {scale*100}%");
+            if(scale==1.5f)
+            {
+                using var preview=Ink.Surface(hot.Width+36,h);
+                using var draw=Graphics.FromImage(preview);
+                draw.Clear(ink.Paper);
+                draw.DrawImageUnscaled(hot,18,0);
+                preview.Save($"work/{theme}-charging-strip.png",ImageFormat.Png);
+            }
+            sample.Save($"work/{theme}-rotation-{scale*100:0}.png",ImageFormat.Png);
+        }
+    }
+    static void TestMic(Action<bool,string> check,DateTimeOffset at,Reading mouse,Reading keyboard)
+    {
+        const string root=@"USB\VID_2CA3&PID_4011";
+        check(DjiMic.Matches(root+@"&mi_06\test") && !DjiMic.Matches(root+@"\test")
+            && !DjiMic.Matches(root+@"&MI_01\test") && !DjiMic.Matches(root+@"&MI_00\test")
+            && !DjiMic.Matches(root+@"&MI_060\test") && !DjiMic.Matches(@"USB\VID_2CA3&PID_4012&MI_06\test"),
+            "DJI allow-list excludes parent, audio, HID and other models");
+        var rx=DjiMic.Receiver(Link.DriverMissing,at);
+        check(!rx.Fresh && rx.Level=="—" && rx.State.Contains("WinUSB"),"MI_06 missing driver is not a battery");
+        // Synthetic reports with precomputed checksums, including the alternate CRC residue.
+        var pair=Convert.FromHexString("5576040000000000005B030300000000000000000000000000000000000000000000000000000000000000000000000000000000000200000000001C0000000000000000000000000000000000000000000000000001000000000007000000000000000000000000000000000000000000000000D69B");
+        var empty=Convert.FromHexString("5536040000000000005B0303000000000000000000000000000000000000000000000000000000000000000000000000000000002743");
+        var unknown=Convert.FromHexString("5556040000000000005B03030000000000000000000000000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000816");
+        var parser=new MicFrames();
+        parser.Feed([0x01,0x55,0xff,0x55,0x76,0x55,0x55,0x55,..pair[..35]],at);
+        check(parser.Latest==null,"resync and wait for complete frame");
+        parser.Feed(pair.AsSpan(35),at);
+        var rows=parser.Latest!;
+        check(rows is [{Id:"dji-mini-tx2",Percent:5,Charging:false,NoiseCancelling:false},
+            {Id:"dji-mini-tx1",Percent:100,Charging:true,NoiseCancelling:true}],
+            "TX1 and TX2 identified by unit even when reversed");
+        var tx1=rows[1];var tx2=rows[0];
+        check(tx1.Level=="≈100%" && tx1.State=="正在充电","coarse gauge does not assert charge complete");
+        var history=new Track();
+        history.Accept(tx1 with {Time=at.AddMinutes(-40),Percent=55,Charging=false});
+        history.Accept(tx1 with {Time=at.AddMinutes(-20),Percent=40,Charging=false});
+        var current=history.Accept(tx1 with {Percent=20,Charging=false});
+        check(history.Estimate(current)==null,"do not predict hours from gauge steps");
+        parser.Feed([..empty,..unknown],at);
+        var none=history.Accept(parser.Latest!.Single());
+        check(parser.Accepted==3 && none is {Gauge:0,Percent:null,Fresh:false} && history.Samples.Count==3,
+            "unknown gauge and alternate checksum, no cached or false zero value");
+        check(!history.ShouldAlert(none,15) && !history.ShouldAlert(tx2 with{Charging=true},15)
+            && history.ShouldAlert(tx2,15) && !history.ShouldAlert(tx2,15),"low gauge alerts once, never when charging");
+        parser.Feed(empty,at);
+        check(parser.Latest is [{Link:Link.NoTransmitter,Percent:null}],"receiver with no TX replaces previous snapshot");
+        var broken=pair.ToArray();broken[59]^=4;
+        parser.Feed(broken,at);
+        parser.Feed(Convert.FromHexString("5576040000000000005B030300000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000001D00000000000000000000000000000000000000000000000000010000000000180000000000000000000000000000000000000000000000000682"),at);
+        parser.Feed(Convert.FromHexString("5556040000000000005B0303000000000000000000000000000000000000000000000000000000000000000000000000000000000003000000000007000000000000000000000000000000000000000000000000A231"),at);
+        parser.Feed(Convert.FromHexString("5556040000000000005A030300000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000400000000000000000000000000000000000000000000000058C2"),at);
+        check(parser.Accepted==4,"reject checksum damage, duplicate TX, invalid unit and foreign frame");
+        foreach(byte b in pair)parser.Feed([b],at);
+        check(parser.Accepted==5 && parser.Latest!.Length==2,"bytewise fragmentation after corruption");
+        ushort[] checksums=[0xAEBA,0xBF56,0x8D62,0x9C8E,0xE90A,0xF8E6,0xCAD2,0xDB3E];
+        int?[] levels=[null,100,85,70,55,40,20,5];
+        var single=unknown.ToArray();
+        for(int i=0;i<checksums.Length;i++)
+        {
+            single[59]=(byte)(i<<2);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(single.AsSpan(84),checksums[i]);
+            parser.Feed(single,at);
+            check(parser.Latest is [var tx] && tx.Gauge==i && tx.Percent==levels[i] && tx.Id==tx1.Id,
+                $"single TX gauge {i}");
+        }
+        var prefs=new Preferences();
+        var rotation=new DeviceRotation(prefs);
+        rotation.Update([rx,mouse,tx2],0);
+        check(rotation.Current==tx2 && rotation.Queue.Count()==1,"low TX wins over receiver status and healthy mouse");
+        foreach(var ink in new[]{new Ink(false),new Ink(true)})
+        {
+            string theme=ink.Dark?"dark":"light";
+            foreach(var device in new[]{rx,tx1,tx2})
+            {
+                List<Reading> list=device==rx?[mouse,keyboard,rx]:[mouse,keyboard,tx1,tx2];
+                using var bmp=Ink.Surface(525,(int)(PanelArt.Height(true,list.Count)*1.5));
+                using var g=Graphics.FromImage(bmp);
+                Ink.Setup(g,1.5f);
+                var readings=new Track();readings.Accept(device);
+                new PanelArt(ink,prefs).Paint(g,device,readings,list,true,false,0,-1,at,false);
+                bmp.Save($"work/{theme}-{device.Id}.png",ImageFormat.Png);
+            }
+            RenderRotation(ink,prefs,theme,check,[mouse,keyboard with {Charging=false},tx1 with {Charging=false,Percent=70},tx1,tx2,keyboard]);
+        }
+        check(true,"DJI details, receiver state and taskbar in both themes");
+    }
+
+    public static void WriteIcon()
+    {
+        int[] sizes=[16,20,24,32,40,48,64,128,256];
+        var data=sizes.Select(size=>{
+            using var bmp=Ink.Logo(size);
+            using var bytes=new MemoryStream();
+            bmp.Save(bytes,ImageFormat.Png);
+            return bytes.ToArray();
+        }).ToList();
+        using var output=new BinaryWriter(File.Create("Wick.ico"));
+        output.Write((ushort)0);output.Write((ushort)1);output.Write((ushort)sizes.Length);
+        int offset=6+sizes.Length*16;
+        for(int i=0;i<sizes.Length;i++)
+        {
+            output.Write((byte)sizes[i]);output.Write((byte)sizes[i]);
+            output.Write((ushort)0);output.Write((ushort)1);output.Write((ushort)32);
+            output.Write(data[i].Length);output.Write(offset);
+            offset+=data[i].Length;
+        }
+        foreach(var icon in data)output.Write(icon);
+    }
+}
