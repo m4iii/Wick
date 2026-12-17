@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.4.21</Version>
+    <Version>0.4.27</Version>
     <Product>Wick</Product>
     <Description>无线外设电量监控</Description>
     <ApplicationManifest>app.manifest</ApplicationManifest>

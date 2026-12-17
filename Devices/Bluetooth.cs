@@ -25,7 +25,7 @@ static class Bluetooth
             foreach(string id in Present(bus))
                 if(bus!="HID" || id.Contains("BTH",StringComparison.OrdinalIgnoreCase) || id.Contains("00001812")) yield return id;
     }
-    public static List<Reading> Poll()
+    public static List<Reading> Poll(Dictionary<string,long>? arrivals=null)
     {
         List<Node> nodes=[];
         foreach(string path in Paths())
@@ -37,6 +37,8 @@ static class Bluetooth
             if(!root && value is not [<=100]) continue;
             byte[] container=Read(dev,"8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C",2) ?? Encoding.UTF8.GetBytes(path);
             string key="bt-"+Convert.ToHexString(SHA256.HashData(container))[..16];
+            if(root && arrivals!=null && arrivals.TryGetValue(key,out long last))
+                arrivals[key]=Math.Max(last,LastArrival(dev));
             const string deviceProp="A45C254E-DF1C-4EFD-8020-67D146A850E0";
             string name=Encoding.Unicode.GetString(Read(dev,deviceProp,14)??Read(dev,deviceProp,2)??[]).TrimEnd('\0');
             var flag=Read(dev,"83DA6326-97A6-4088-9453-A1923F573B29",15);

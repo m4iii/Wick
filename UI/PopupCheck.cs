@@ -10,9 +10,9 @@ sealed partial class Popup
     internal bool Turning(string id)=>Animating && angles.ContainsKey(Rows.FindIndex(r=>r.Id==id)-offset);
 
     // Test the same press/release handlers as a real click without moving the pointer.
-    internal void ExerciseClick(Point at,Action? whilePressed=null)
+    internal void ExerciseClick(Point at,Action? whilePressed=null,MouseButtons button=MouseButtons.Left)
     {
-        var e=new MouseEventArgs(MouseButtons.Left,1,at.X,at.Y,0);
+        var e=new MouseEventArgs(button,1,at.X,at.Y,0);
         OnMouseDown(e);
         whilePressed?.Invoke();
         OnMouseUp(e);
@@ -185,8 +185,8 @@ sealed partial class MonitorApp
                 float scale=panel.Width/(float)PanelArt.Width;
                 int HeaderZone(int x,int y)=>panel.Zone(new Point((int)(x*scale),(int)(y*scale)));
                 if(HeaderZone(282,26)!=0 || HeaderZone(316,26)!=2)throw new InvalidOperationException("hover header targets");
-                if(canRefreshAt<=previousRefresh || canRefreshAt<=Now)throw new InvalidOperationException("hover did not start refresh");
-                notes.Add($"view refresh on opening #{i+1}, previous refresh timer advanced");
+                if(canRefreshAt!=previousRefresh)throw new InvalidOperationException("hover forced a device refresh");
+                notes.Add($"hover #{i+1} showed existing readings without forcing a refresh");
                 Point RowCenter(int n)=>new(panel.Width/2,(int)((PanelArt.HoverTop+PanelArt.HoverRow*(n+0.5f))*scale));
                 int visible=Math.Min(rows.Count,(int)Math.Round((panel.Height/scale-PanelArt.HoverTop-PanelArt.HoverPadding)/PanelArt.HoverRow));
                 if(visible==0 || rows.Count<=4 && visible!=rows.Count)throw new InvalidOperationException("missing hover rows");

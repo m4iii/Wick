@@ -18,6 +18,11 @@ sealed partial class MonitorApp : ApplicationContext
     readonly List<Reading> rows=[];
     readonly RowRefresh refreshes=new();
     readonly RefreshSchedule polls;
+    readonly DeviceRemovals removals;
+    readonly ReceiverWatch receivers=new();
+    readonly WakeCycle wake=new();
+    readonly SnapshotWriter writer=new();
+    readonly ChargeAlerts chargeAlerts=new();
     readonly DeviceRotation rotation;
     readonly Timer pulse=new(){Interval=1000},hover=new(){Interval=32};
     readonly CancellationTokenSource stop=new();
@@ -34,10 +39,13 @@ sealed partial class MonitorApp : ApplicationContext
     Ink ink=new(Ink.SystemDark());
     bool busy,disposed,disabled,micBusy,mouseBusy,keyboardPresent;
     bool refreshScan,refreshMic;
+    bool checkMic;
     long canRefreshAt,discoveryFinished;
     int keyboardMisses;
-    long blockUntil,lastStatus;
-    string? activeId;
+    long blockUntil;
+    bool historyDirty,latestDirty;
+    string? activeId,notificationId;
+    readonly AboutMenu about;
     Endpoint? mousePath;
     CancellationTokenSource? keyboardRequest;
     Task idleKeyboardTask=Task.CompletedTask;
@@ -50,15 +58,24 @@ sealed partial class MonitorApp : ApplicationContext
     public MonitorApp(bool smoke=false,bool exercise=false)
     {
         this.smoke=smoke;
+        about=new AboutMenu(ReleaseInfo.LatestAsync,stop.Token);
         _=dispatcher.Handle;
         prefs.IntervalSeconds=Math.Clamp(prefs.IntervalSeconds,15,3600);
         polls=new RefreshSchedule(prefs,refreshes);
+        removals=new DeviceRemovals(prefs);
         prefs.Threshold=Math.Clamp(prefs.Threshold,0,100);
         prefs.RotationSeconds=Math.Clamp(prefs.RotationSeconds,2,60);
         rotation=new DeviceRotation(prefs);
         panel=new Popup {Prefs=prefs,Palette=ink,Rows=rows,Records=records,Details=id=>OpenFull(id),
             Options=OpenMenu,UpdateNow=RefreshNow,RefreshDevice=RefreshDevice,Refreshes=refreshes,
             EnableMic=EnableMic};
+        // The hidden top-level window receives broadcasts before the first hover.
+        if(!smoke)
+        {
+            panel.DevicesChanged+=()=>receivers.Signal(Now);
+            panel.SleepChanged+=SleepChanged;
+            _=panel.Handle;
+        }
         // The short-lived UI test drives the same handlers using synthetic coordinates.
         // Do not mix mouse events from the desktop into that deterministic sequence.
         bool automated=smoke && exercise;
@@ -70,7 +87,7 @@ sealed partial class MonitorApp : ApplicationContext
         UpdateTrayIcon();
         tray.Text="Wick · 无线设备电量";
         tray.MouseUp+=(_,e)=>{ if(automated)return; if(e.Button==MouseButtons.Right) OpenMenu(-1); else if(e.Button==MouseButtons.Left) OpenFull(null,true); };
-        tray.BalloonTipClicked+=(_,_)=>OpenFull(null,true);
+        tray.BalloonTipClicked+=(_,_)=>OpenFull(notificationId,true);
         tray.Visible=true;
         pulse.Tick+=(_,_)=>Tick();
         hover.Tick+=(_,_)=>HoverTick(testPoint??Cursor.Position);
@@ -84,6 +101,12 @@ sealed partial class MonitorApp : ApplicationContext
         if(!disposed && !dispatcher.IsDisposed)dispatcher.BeginInvoke(action);
     }
     long Now=>Environment.TickCount64;
+    void SleepChanged(bool sleeping)
+    {
+        if(disposed || !wake.Changed(sleeping,Now))return;
+        keyboardRequest?.Cancel();
+        if(!sleeping)rotation.Restart(Now);
+    }
     void UpdateTrayIcon()
     {
         int size=Math.Max(16,(int)Math.Round(16*Scale()));
@@ -103,6 +126,8 @@ sealed partial class MonitorApp : ApplicationContext
     {
         if(disposed)return;
         if(requestExit.WaitOne(0)){ExitThread();return;}
+        if(wake.MissedResume(Now))SleepChanged(false);
+        if(wake.Suspended)return;
         if(requestOpen.WaitOne(0)) OpenFull(null);
         if(smoke && Now-started>38000){SaveStatus(true);ExitThread();return;}
         if(ExpiredKeyboardRow()>=0)Publish();
@@ -111,16 +136,14 @@ sealed partial class MonitorApp : ApplicationContext
         if(strip.Hover && panel.Visible)panel.AvoidOverlap();
         rotation.Tick(Now,strip.Hover || panel.Visible || panel.MenuOpen || enablingMic);
         long now=Now;
-        if(keyboardRequest==null && !refreshes.Locked(Radio.KeyboardId,now) &&
-           Radio.KeyboardDue(IdleKeyboard,keyboardPresent,now,polls.Next(Radio.KeyboardId,keyboardMisses),Hid.Idle))
+        if(wake.BeginSync(now,busy || micBusy || mouseBusy || enablingMic || keyboardRequest!=null))
         {
-            idleKeyboardTask=ReadKeyboard(false);
-            WatchPoll(Radio.KeyboardId,idleKeyboardTask);
+            polls.AfterResume();
+            statusKey="";
+            receivers.Signal(now);
+            discoveryFinished=0;
         }
-        if(!micBusy && !enablingMic && MicDue(now))_=ReadMic();
-        if(!busy && (discoveryFinished==0 || now-discoveryFinished>=prefs.IntervalSeconds*1000L ||
-            rows.Any(r=>IsBluetooth(r) && polls.Due(r.Id,now))))_=Schedule();
-        if(!busy && !mouseBusy && mousePath!=null && polls.Due(Radio.MouseId,now))_=ReadMouse(mousePath);
+        if(!wake.Pending)PollDevices(now);
         if((Now-started)/1000%8==0)
         {
             bool dark=Ink.SystemDark();
@@ -130,7 +153,21 @@ sealed partial class MonitorApp : ApplicationContext
         // Advance the displayed age even when no device has reported a new value.
         if(panel.Visible)panel.RefreshAges(DateTimeOffset.Now);
         Sync();
-        SaveStatus(false);
+    }
+    void PollDevices(long now)
+    {
+        bool recheck=receivers.Due(now);
+        if(!recheck && !busy && wake.CanAutoQuery(now) && keyboardRequest==null && !refreshes.Locked(Radio.KeyboardId,now) &&
+           Radio.KeyboardDue(IdleKeyboard,keyboardPresent,now,polls.Next(Radio.KeyboardId,keyboardMisses),Hid.Idle))
+        {
+            idleKeyboardTask=ReadKeyboard(false);
+            WatchPoll(Radio.KeyboardId,idleKeyboardTask);
+        }
+        // Let the USB scan identify a replaced receiver before starting its read.
+        if(!recheck && !micBusy && !enablingMic && (checkMic || MicDue(now)))_=ReadMic();
+        if(!busy && (recheck || discoveryFinished==0 || now-discoveryFinished>=prefs.IntervalSeconds*1000L ||
+            rows.Any(r=>IsBluetooth(r) && polls.Due(r.Id,now))))_=Schedule();
+        if(!busy && !mouseBusy && mousePath!=null && polls.Due(Radio.MouseId,now))_=ReadMouse(mousePath);
     }
     void Sync()
     {
@@ -138,10 +175,10 @@ sealed partial class MonitorApp : ApplicationContext
         try {strip.Sync(rotation.Current,prefs,ink);}
         catch(Exception e) {Local.Error(e);disabled=true;strip.Dispose();}
     }
-    // Opening a view refreshes the safe sources only. Coalesce quick re-entries.
+    // Direct detail opens and F5 refresh the safe sources. Hover is read-only.
     void RefreshNow()
     {
-        if(disposed || Now<canRefreshAt)return;
+        if(disposed || wake.Suspended || wake.Pending || Now<canRefreshAt)return;
         canRefreshAt=Now+2000;
         if(MicDue(Now,onOpen:true))_=ReadMic(onOpen:true);
         _=Schedule(onOpen:true);
@@ -173,7 +210,8 @@ sealed partial class MonitorApp : ApplicationContext
     }
     async void RefreshDevice(Reading device)
     {
-        if(disposed)return;
+        if(disposed || wake.Suspended || removals.Contains(device.Id))return;
+        int generation=wake.Generation;
         bool startRead=refreshes.Click(device.Id,Now);
         panel.RedrawButton(device.Id);
         // The row already contains the latest result. Leave its timestamp, history
@@ -191,7 +229,7 @@ sealed partial class MonitorApp : ApplicationContext
                         keyboardRequest?.Cancel();
                         await idleKeyboardTask;
                     }
-                    if(!disposed)await ReadKeyboard(true);
+                    if(!disposed && generation==wake.Generation && !removals.Contains(device.Id))await ReadKeyboard(true);
                     break;
                 case Radio.MouseId:
                     await ReadMouse(mousePath);
@@ -238,9 +276,9 @@ sealed partial class MonitorApp : ApplicationContext
         catch(Exception e){ Local.Error(e); }
         finally
         {
-            polls.Finish(Radio.KeyboardId,Now);
+            if(!request.IsCancellationRequested && !removals.Contains(Radio.KeyboardId))polls.Finish(Radio.KeyboardId,Now);
             keyboardRequest=null;
-            lastKeyboardQuery=query;
+            if(!request.IsCancellationRequested)lastKeyboardQuery=query;
             if(!disposed)Publish();
         }
     }
@@ -276,7 +314,7 @@ sealed partial class MonitorApp : ApplicationContext
     // A click during a background read follows that same task through to completion.
     Task ReadMic(bool onOpen=false)
     {
-        if(disposed || enablingMic)return Task.CompletedTask;
+        if(disposed || wake.Suspended || enablingMic)return Task.CompletedTask;
         refreshMic|=onOpen;
         if(!micBusy)micRead=ReadMicCore();
         return WatchShared(micRead,r=>r.Kind==Kind.Microphone,refreshMic);
@@ -285,25 +323,29 @@ sealed partial class MonitorApp : ApplicationContext
     {
         if(disposed || micBusy || enablingMic)return;
         micBusy=true;
+        checkMic=false;
+        int generation=wake.Generation;
         try
         {
-            var results=await Task.Run(()=>DjiMic.Poll(stop.Token));
-            if(disposed)return;
+            var pending=removals.BeginMicRead();
+            var (results,arrival)=await Task.Run(()=>(DjiMic.Poll(stop.Token),pending.Length>0?DjiMic.ReceiverArrival():0));
+            if(disposed || checkMic || generation!=wake.Generation)return;
+            if(removals.Microphones(pending,results,arrival))SaveSettings();
             ReplaceMic(results);
         }
         catch(Exception e)
         {
-            if(!disposed)
+            if(!disposed && generation==wake.Generation)
             {
                 Local.Error(e);
-                if(readings.Values.Any(x=>x.Kind==Kind.Microphone))
+                if(!checkMic && readings.Values.Any(x=>x.Kind==Kind.Microphone))
                     ReplaceMic([DjiMic.Receiver(Link.Busy,DateTimeOffset.Now)]);
             }
         }
         finally
         {
             micBusy=refreshMic=false;
-            polls.Finish(DjiMic.RxId,Now);
+            if(generation==wake.Generation)polls.Finish(DjiMic.RxId,Now);
             if(!disposed)Publish();
         }
     }
@@ -315,11 +357,12 @@ sealed partial class MonitorApp : ApplicationContext
             if(!results.Any(r=>r.Id==id)){readings.Remove(id);polls.Forget(id);}
         foreach(var r in results)
         {
+            if(removals.Contains(r.Id))continue;
             if(r.Id==DjiMic.RxId)readings[r.Id]=r;
             else ApplyShared(r,refreshMic);
         }
         if(panel.Selected is {} selected && previous.Contains(selected) && !readings.ContainsKey(selected))
-            panel.Selected=results.MinBy(x=>x.Id)?.Id;
+            panel.Selected=results.Where(r=>readings.ContainsKey(r.Id)).MinBy(x=>x.Id)?.Id;
     }
     void ApplyShared(Reading r,bool onOpen)
     {
@@ -330,7 +373,7 @@ sealed partial class MonitorApp : ApplicationContext
     }
     Task Schedule(bool onOpen=false)
     {
-        if(disposed)return Task.CompletedTask;
+        if(disposed || wake.Suspended)return Task.CompletedTask;
         refreshScan|=onOpen;
         if(!busy)discovery=DiscoverAndRead();
         return WatchShared(discovery,IsBluetooth,refreshScan);
@@ -338,37 +381,92 @@ sealed partial class MonitorApp : ApplicationContext
     async Task DiscoverAndRead()
     {
         busy=true;
+        int generation=wake.Generation;
         try
         {
-            var (devices,bt)=await Task.Run(()=>(Hid.Discover(),Bluetooth.Poll()));
-            if(disposed)return;
-            var present=new HashSet<string>();
-            foreach(var r in bt){ApplyShared(r,refreshScan);present.Add(r.Id);}
-            UpdateKeyboard(devices.Keyboard);
-            if(keyboardPresent)present.Add(Radio.KeyboardId);
-            bool arrival=mousePath!=devices.Mouse;
-            mousePath=devices.Mouse;
-            if(mousePath!=null)
-            {
-                present.Add(Radio.MouseId);
-                if(arrival)Apply(Radio.Placeholder(true));
-                if(!mouseBusy && polls.Due(Radio.MouseId,Now,arrival || refreshScan))
-                    _=ReadMouse(mousePath);
-            }
-            foreach(string id in readings.Keys.Where(id=>readings[id].Kind!=Kind.Microphone && !present.Contains(id)).ToList())
-            {
-                var offline=readings[id] with {Link=Link.Offline,Charging=null,Millivolts=null,Percent=null,Time=DateTimeOffset.Now};
-                if(IsBluetooth(offline))ApplyShared(offline,refreshScan);
-                else if(readings[id].Link!=Link.Offline)Apply(offline);
-            }
+            var arrivals=removals.BeginDiscovery();
+            bool inspect=receivers.Begin(Now);
+            var (devices,bt,usb)=await Task.Run(()=>{
+                Receivers? snapshot=inspect?Receivers.Inspect():null;
+                var found=Hid.Discover();
+                if(arrivals.ContainsKey(Radio.KeyboardId))
+                    arrivals[Radio.KeyboardId]=snapshot?.Keyboard??Hid.ReceiverArrival(false);
+                if(arrivals.ContainsKey(Radio.MouseId))
+                    arrivals[Radio.MouseId]=snapshot?.Mouse??Hid.ReceiverArrival(true);
+                return (found,Bluetooth.Poll(arrivals),snapshot);
+            });
+            if(disposed || generation!=wake.Generation)return;
+            if(usb is {} current)ObserveReceivers(current);
+            ReplaceDevices(devices.Mouse,devices.Keyboard,bt,arrivals);
+            if(!micBusy && !enablingMic && (checkMic || inspect && MicDue(Now)))_=ReadMic();
         }
         catch(Exception e)
         {
+            if(disposed || generation!=wake.Generation)return;
             Local.Error(e);
             foreach(var r in rows)
                 if(IsBluetooth(r) && polls.Due(r.Id,Now))polls.Finish(r.Id,Now);
         }
-        finally { discoveryFinished=Now;busy=refreshScan=false;if(!disposed)Publish(); }
+        finally
+        {
+            if(generation==wake.Generation)discoveryFinished=Now;
+            busy=refreshScan=false;
+            if(!disposed)Publish();
+        }
+    }
+    void ObserveReceivers(Receivers current)
+    {
+        var changed=receivers.Observe(current);
+        // A fast replug can reuse exactly the same Windows interface path.
+        if(changed.Mouse){mousePath=null;chargeAlerts.Forget(Radio.MouseId);}
+        if(changed.Keyboard){UpdateKeyboard(false);chargeAlerts.Forget(Radio.KeyboardId);}
+        if(changed.Mic)
+        {
+            checkMic=true;
+            if(current.MicCount==0)ReplaceMic([]);
+            else foreach(var row in rows.Where(r=>r.Kind==Kind.Microphone))
+            {
+                polls.Forget(row.Id);
+                refreshes.Forget(row.Id);
+            }
+        }
+    }
+    void ReplaceDevices(Endpoint? mouse,bool keyboard,List<Reading> bt,Dictionary<string,long> arrivals)
+    {
+        if(removals.Discover(mouse!=null,keyboard,bt,arrivals))SaveSettings();
+        var present=new HashSet<string>();
+        foreach(var r in bt)
+            if(!removals.Contains(r.Id)){ApplyShared(r,refreshScan);present.Add(r.Id);}
+        keyboard&=!removals.Contains(Radio.KeyboardId);
+        if(keyboard && !keyboardPresent)
+        {
+            keyboardMisses=0;
+            polls.Forget(Radio.KeyboardId);
+            refreshes.Forget(Radio.KeyboardId);
+        }
+        UpdateKeyboard(keyboard);
+        if(keyboardPresent)present.Add(Radio.KeyboardId);
+        if(removals.Contains(Radio.MouseId))mouse=null;
+        bool arrival=mousePath!=mouse;
+        if(arrival)mousePath=mouse;
+        if(mousePath!=null)
+        {
+            present.Add(Radio.MouseId);
+            if(arrival)
+            {
+                polls.Forget(Radio.MouseId);
+                refreshes.Forget(Radio.MouseId);
+                Apply(Radio.Placeholder(true));
+            }
+            if(!mouseBusy && polls.Due(Radio.MouseId,Now,arrival || refreshScan))
+                _=ReadMouse(mousePath);
+        }
+        foreach(string id in readings.Keys.Where(id=>readings[id].Kind!=Kind.Microphone && !present.Contains(id)).ToList())
+        {
+            var offline=readings[id] with {Link=Link.Offline,Charging=null,Millivolts=null,Percent=null,Time=DateTimeOffset.Now};
+            if(IsBluetooth(offline))ApplyShared(offline,refreshScan);
+            else if(readings[id].Link!=Link.Offline)Apply(offline);
+        }
     }
     Task ReadMouse(Endpoint? endpoint)
     {
@@ -382,12 +480,13 @@ sealed partial class MonitorApp : ApplicationContext
     async Task ReadMouseCore(Endpoint? endpoint)
     {
         mouseBusy=true;
+        int generation=wake.Generation;
         try
         {
             if(endpoint==null)
             {
                 var devices=await Task.Run(()=>Hid.Discover());
-                if(disposed)return;
+                if(disposed || generation!=wake.Generation || removals.Contains(Radio.MouseId))return;
                 endpoint=mousePath??=devices.Mouse;
                 if(endpoint==null)
                 {
@@ -396,23 +495,41 @@ sealed partial class MonitorApp : ApplicationContext
                 }
             }
             var r=await Task.Run(()=>Radio.PollMouse(endpoint,stop.Token));
-            if(disposed || mousePath!=endpoint)return;
+            if(disposed || generation!=wake.Generation || !ReferenceEquals(mousePath,endpoint))return;
             Apply(r);
         }
         catch(Exception e){Local.Error(e);}
         finally
         {
-            polls.Finish(Radio.MouseId,Now);
+            if(generation==wake.Generation && ReferenceEquals(mousePath,endpoint) && !removals.Contains(Radio.MouseId))
+                polls.Finish(Radio.MouseId,Now);
             mouseBusy=false;
             if(!disposed)Publish();
         }
     }
     void Apply(Reading r)
     {
+        if(removals.Contains(r.Id))return;
         if(!records.TryGetValue(r.Id,out var track))records[r.Id]=track=new Track();
+        var previous=track.Samples.LastOrDefault();
+        bool warned=track.Warned;
         readings[r.Id]=track.Accept(r);
+        bool full=chargeAlerts.Observe(r);
         if(r.Fresh && track.ShouldAlert(r,prefs.Limit(r)) && !smoke)
+        {
+            notificationId=r.Id;
             tray.ShowBalloonTip(5000,"Wick · 电量偏低",$"{prefs.Name(r)} 还剩 {r.Level}，记得充电。",ToolTipIcon.Warning);
+        }
+        else if(full && prefs.NotifyWhenFull && !smoke)
+        {
+            notificationId=r.Id;
+            tray.ShowBalloonTip(5000,"Wick · 已充满",$"{prefs.Name(r)} 已充至 100%。",ToolTipIcon.Info);
+        }
+        if(r.Fresh)
+        {
+            latestDirty=true;
+            historyDirty|=warned!=track.Warned || previous!=track.Samples.LastOrDefault();
+        }
     }
     int ExpiredKeyboardRow()
     {
@@ -441,24 +558,31 @@ sealed partial class MonitorApp : ApplicationContext
         if(tray.Text!=tip)tray.Text=tip.Length<=62?tip:tip[..59]+"…";
         panel.Busy=busy || mouseBusy || micBusy || keyboardRequest!=null;
         if(panel.Visible) {panel.Place();panel.Invalidate();}
-        if(!smoke && !busy && records.Count>0) SaveHistory();
+        if(!busy)SaveHistory();
         Sync();
         SaveStatus(false);
     }
-    string lastHistory="";
-    void SaveHistory()
+    void SaveHistory(bool exiting=false)
     {
-        string key=string.Join(';',records.Select(pair=>
-            $"{pair.Key}/{pair.Value.Samples.LastOrDefault()?.Time.UtcTicks}/{pair.Value.Warned}"));
-        if(lastHistory!=key){Local.Save("history.json",records);lastHistory=key;}
+        if(smoke || !historyDirty && !(exiting && latestDirty))return;
+        writer.Save("history.json",records.ToDictionary(pair=>pair.Key,pair=>pair.Value.Snapshot()));
+        historyDirty=latestDirty=false;
+    }
+    void SaveSettings()
+    {
+        writer.Save("settings.json",prefs.Snapshot());
+        if(smoke)writer.Flush();
     }
     void SaveStatus(bool force)
     {
+        // Record meaningful changes only. Rotation, window position, hover and
+        // the age of the same reading are transient UI state, not write triggers.
+        string key=$"{strip.Visible}/{rotation.LowOnly}/{prefs.RotationSeconds}/{lastKeyboardQuery?.Started.UtcTicks}/{prefs.IntervalSeconds}/{IdleKeyboard}/"+
+            string.Join(',',rotation.Queue)+"/"+string.Join(',',rows.Select(r=>
+                $"{r.Id}:{r.Link}:{r.Percent}:{r.Charging}:{r.NoiseCancelling}:{prefs.RefreshSeconds(r.Id)}"));
+        if(!force && statusKey==key)return;
+        statusKey=key;
         var bounds=strip.Bounds;
-        string key=$"{strip.Visible}/{rotation.Current?.Id}/{rotation.LowOnly}/{bounds}/{panel.Visible}/{panel.Selected}/{panel.Expanded}/{lastKeyboardQuery?.Started.UtcTicks}/{prefs.IntervalSeconds}/{IdleKeyboard}/"+string.Join(',',rows.Select(r=>$"{r.Id}:{r.Link}:{r.Percent}:{r.Charging}:{r.NoiseCancelling}:{prefs.RefreshSeconds(r.Id)}"));
-        if(!force && statusKey==key && Now-lastStatus<60000)return;
-        if(!force && Now-lastStatus<400)return;
-        statusKey=key; lastStatus=Now;
         var obj=new {version=typeof(Program).Assembly.GetName().Version?.ToString(3),at=DateTimeOffset.Now,strip=strip.Visible,x=bounds.X,y=bounds.Y,
             bounds.Width,bounds.Height,strip.PaintCount,strip.HitCount, panel=panel.Visible, panel.Expanded, panel.Selected,
             hitTargets=smoke && strip.Visible && strip.Hit(new Point(bounds.Left+bounds.Width/2,bounds.Top+bounds.Height/2))?new[]{0}:null,
@@ -471,7 +595,7 @@ sealed partial class MonitorApp : ApplicationContext
             Directory.CreateDirectory("work");
             File.WriteAllBytes("work/smoke.json",JsonSerializer.SerializeToUtf8Bytes(obj,Local.Json));
         }
-        else Local.Save("status.json",obj);
+        else writer.Save("status.json",obj);
     }
     void HoverStart()
     {
@@ -507,7 +631,6 @@ sealed partial class MonitorApp : ApplicationContext
                 activeId=device.Id;
                 panel.Open(strip.Bounds,device.Id,false,Scale());
                 panel.Update();
-                RefreshNow();
             }
             return;
         }
@@ -530,8 +653,9 @@ sealed partial class MonitorApp : ApplicationContext
     void ScrollStrip(int steps)
     {
         if(disposed || !strip.Visible || panel.MenuOpen || !rotation.Step(steps,Now))return;
-        // Do not reopen the hover list or refresh devices when only the icon changes.
-        if(panel.Visible && !panel.Expanded)activeId=panel.Selected=rotation.Current!.Id;
+        // Reuse the current view, including its history range. No extra reads.
+        activeId=rotation.Current!.Id;
+        if(panel.Visible)panel.FollowStrip(activeId);
         Sync();
     }
     void Clicked(bool right)
@@ -553,12 +677,34 @@ sealed partial class MonitorApp : ApplicationContext
         panel.Open(target,id,true,Scale());
         if(opening)RefreshNow();
         SetForegroundWindow(panel.Handle);
-        SaveStatus(true);
+        if(smoke)SaveStatus(true);
     }
     void Change(Action mutation)
     {
-        mutation();Local.Save("settings.json",prefs);Publish();
+        mutation();SaveSettings();Publish();
     }
+    void RemoveDevice(string id)
+    {
+        if(disposed || !readings.Remove(id,out var device))return;
+        int index=rows.FindIndex(r=>r.Id==id);
+        removals.Remove(device,DateTimeOffset.UtcNow);
+        chargeAlerts.Forget(id);
+        SaveSettings();
+        if(id==Radio.KeyboardId)
+        {
+            UpdateKeyboard(false);
+            keyboardMisses=0;
+        }
+        if(id==Radio.MouseId)mousePath=null;
+        polls.Forget(id);
+        refreshes.Forget(id);
+        string? next=rows.ElementAtOrDefault(index+1)?.Id??rows.ElementAtOrDefault(index-1)?.Id;
+        if(panel.Selected==id)panel.Selected=next;
+        if(activeId==id)activeId=next;
+        Publish();
+    }
+    MenuCommand RemoveCommand(Reading device,bool direct=false)=>
+        Item("删除设备",()=>RemoveDevice(device.Id),glyph:"\uE74D",value:direct?prefs.Name(device):"重连后恢复");
     static MenuCommand Item(string name,Action? action=null,bool check=false,string glyph="",string? value=null,bool toggle=false)
     {
         var item=new MenuCommand(name,glyph,value,toggle){Checked=check};
@@ -625,6 +771,7 @@ sealed partial class MonitorApp : ApplicationContext
             if(s.Length>0) Change(()=>prefs.Names[r.Id]=s[..Math.Min(34,s.Length)]);
         }),glyph:"\uE70F"));
         if(prefs.Names.ContainsKey(r.Id))sub.DropDownItems.Add(Item("恢复默认名称",()=>Change(()=>prefs.Names.Remove(r.Id)),glyph:"\uE7A7"));
+        sub.DropDownItems.Add(RemoveCommand(r));
         return sub;
     }
     const string Startup=@"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -694,10 +841,13 @@ sealed partial class MonitorApp : ApplicationContext
         m.Items.Add(Item("Wick · 所有设备",()=>Post(()=>OpenFull(activeId)),glyph:"\uE8A9"));
         m.Items.Add(Item("立即刷新",()=>refreshRequested=true,glyph:"\uE72C",
             value:deviceId!=null?prefs.Name(rows[device]):null));
+        if(deviceId!=null)m.Items.Add(RemoveCommand(rows[device],true));
         m.Items.Add(new ToolStripSeparator());
         foreach(var d in rows.OrderByDescending(x=>rows.IndexOf(x)==device))m.Items.Add(DeviceMenu(d));
         if(rows.Count>0)m.Items.Add(new ToolStripSeparator());
         m.Items.Add(RefreshInterval());m.Items.Add(Thresholds(null));
+        m.Items.Add(Item("充满提醒",()=>Change(()=>prefs.NotifyWhenFull=!prefs.NotifyWhenFull),
+            prefs.NotifyWhenFull,"\uE930",toggle:true));
         var rotate=Item("任务栏轮播间隔",glyph:"\uE8EE",value:$"{prefs.RotationSeconds} 秒");
         foreach(int seconds in new[]{3,5,10,15,30})
             rotate.DropDownItems.Add(Item($"{seconds} 秒",()=>Change(()=>prefs.RotationSeconds=seconds),prefs.RotationSeconds==seconds));
@@ -705,6 +855,7 @@ sealed partial class MonitorApp : ApplicationContext
         m.Items.Add(Item("仅使用托盘图标",()=>Change(()=>prefs.TrayOnly=!prefs.TrayOnly),prefs.TrayOnly,"\uE7F4",toggle:true));
         m.Items.Add(Item("开机自启",ToggleStartup,Autostart(),"\uE7E8",toggle:true));
         m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(about.Build());
         m.Items.Add(Item("退出 Wick",()=>Post(ExitThread),glyph:"\uE8BB"));
         FluentMenu.Apply(m,ink.Dark,Scale());
         m.Closed+=(_,_)=>{
@@ -725,10 +876,11 @@ sealed partial class MonitorApp : ApplicationContext
         {
             disposed=true;
             stop.Cancel();
-            if(!smoke && records.Count>0)Local.Save("history.json",records);
+            SaveHistory(exiting:true);
             pulse.Dispose();hover.Dispose();requestOpen.Dispose();requestExit.Dispose();
             tray.Visible=false;
             tray.Dispose();menu?.Dispose();panel.Dispose();strip.Dispose();trayIcon?.Dispose();dispatcher.Dispose();
+            writer.Flush();
         }
         base.ExitThreadCore();
     }

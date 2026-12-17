@@ -105,6 +105,14 @@ static class Tests
         var temp=Path.GetFullPath("work/test-data"); Local.Root=temp;
         TestIntervals(Check,mouse,keyboard,offline);
         TestKeyboardValidity(Check,mouse,keyboard);
+        TestDeviceRemovals(Check,mouse,keyboard,offline with {Id="bt-test"});
+        TestReceivers(Check);
+        TestWake(Check);
+        TestSnapshots(Check,mouse);
+        TestFollowStrip(Check,mouse);
+        TestChargeAlerts(Check,mouse,keyboard);
+        TestReleases(Check);
+        TestAboutMenu(Check);
         Local.Save("keyboard.json",pausedTrack);
         var restored=Local.Load<Track>("keyboard.json");
         var historical=restored.Accept(Radio.Placeholder(false,Link.Paused) with {Time=plugged.Time.AddMinutes(2)});
@@ -179,6 +187,234 @@ static class Tests
         TestMic(Check,at,mouse,keyboard);
         log.WriteLine($"{n} checks passed");
         return 0;
+    }
+
+    static void TestWake(Action<bool,string> check)
+    {
+        var wake=new WakeCycle();
+        int before=wake.Generation;
+        check(wake.Changed(true,1000) && !wake.CanAutoQuery(90000) && wake.Generation!=before,
+            "sleep invalidates in-flight results and disables polling");
+        check(wake.Changed(false,95000) && !wake.Changed(false,95200) && wake.Pending,
+            "automatic and interactive resume coalesce");
+        check(!wake.BeginSync(95999,false) && !wake.BeginSync(96000,true) &&
+            wake.BeginSync(97000,false) && !wake.BeginSync(98000,false),
+            "resume waits for drivers and old readers and starts only once");
+        check(!wake.CanAutoQuery(114999) && wake.CanAutoQuery(115000),
+            "sleep cannot satisfy keyboard idle, even after a long break");
+        check(!wake.MissedResume(116000) && wake.MissedResume(150000) && !wake.MissedResume(151000),
+            "a missed resume produces one signal after a long timer gap");
+        var clicks=new RowRefresh();
+        var schedule=new RefreshSchedule(new Preferences{IntervalSeconds=3600},clicks);
+        string[] sources=[Radio.MouseId,"bt-demo",DjiMic.RxId,"dji-mini-tx1"];
+        foreach(var id in sources.Append(Radio.KeyboardId))schedule.Finish(id,100000);
+        clicks.Click("bt-demo",100000);clicks.Finish("bt-demo");
+        schedule.AfterResume();
+        check(!schedule.Due("bt-demo",102000) && sources.All(id=>schedule.Due(id,120000)) &&
+            schedule.Next(Radio.KeyboardId)==3700000,"wake refresh bypasses hour-long safe intervals but keeps manual cooldown and keyboard schedule");
+    }
+    static void TestSnapshots(Action<bool,string> check,Reading mouse)
+    {
+        var writer=new SnapshotWriter();
+        var p=new Preferences();
+        p.RefreshIntervals[mouse.Id]=1800;
+        var track=new Track();
+        track.Accept(mouse);
+        int thread=Environment.CurrentManagedThreadId,worker=0,calls=0;
+        writer.Enqueue("counter",()=>calls+=100);
+        writer.Enqueue("counter",()=>{worker=Environment.CurrentManagedThreadId;calls++;});
+        writer.Save("sample-test.json",track.Snapshot());
+        writer.Save("prefs-test.json",p.Snapshot());
+        track.Samples.Clear();p.RefreshIntervals.Clear();
+        writer.Flush();
+        check(calls==1 && worker!=thread,"same-file writes coalesce on a background worker");
+        check(Local.Load<Track>("sample-test.json").Samples.Count==1 &&
+            Local.Load<Preferences>("prefs-test.json").RefreshSeconds(mouse.Id)==1800,
+            "queued settings and history snapshots cannot change during serialization");
+        writer.Enqueue("again",()=>writer.Enqueue("again",()=>calls++));
+        writer.Flush();
+        check(calls==2,"flush drains writes added while the worker is active");
+    }
+    static void TestFollowStrip(Action<bool,string> check,Reading mouse)
+    {
+        int reads=0;
+        using var popup=new Popup{Prefs=new(),Palette=new Ink(true),Refreshes=new(),
+            Rows=Enumerable.Range(0,7).Select(i=>mouse with {Id=$"item-{i}"}).ToList(),
+            Expanded=true,Selected="item-0",Details=_=>reads++,UpdateNow=()=>reads++,
+            RefreshDevice=_=>reads++,EnableMic=()=>reads++,Options=_=>reads++};
+        popup.FollowStrip("item-6");
+        check(popup.Current?.Id=="item-6" && popup.Expanded && popup.ButtonCenter("item-6").Y>0,
+            "taskbar wheel reveals the selected device outside the detail viewport");
+        popup.FollowStrip("item-0");
+        popup.FollowStrip("gone");
+        check(popup.Current?.Id=="item-0" && popup.ButtonCenter("item-0").Y>0 && reads==0,
+            "taskbar wheel returns to the first row without opening or querying a device");
+    }
+    static void TestReceivers(Action<bool,string> check)
+    {
+        var watch=new ReceiverWatch();
+        var connected=new Receivers(10,20,30,1,Link.Live);
+        check(watch.Begin(10) && watch.Observe(connected)==default && !watch.Due(60000),
+            "USB startup establishes a baseline without an extra poll");
+        watch.Signal(60001);
+        watch.Signal(60050);
+        check(watch.Due(60100) && watch.Begin(60100) && !watch.Begin(60101) && watch.Observe(connected)==default,
+            "USB bursts coalesce, unrelated devices do not wake the DJI reader");
+        watch.Signal(60200);
+        check(!watch.Due(60500) && watch.Begin(61100) && watch.Observe(connected with {MicCount=0,Mic=0,MicState=Link.Offline})==(false,false,true),
+            "changes during an earlier scan survive throttling, including microphone removal");
+        check(!watch.Due(62500) && watch.Begin(62800) && watch.Observe(connected)==(false,false,true) && !watch.Due(99999),
+            "one delayed check detects late drivers, then stops polling");
+        check(watch.Observe(connected with {Mouse=99,Keyboard=100})==(true,true,false),
+            "fast USB replug with reused paths changes both HID sessions independently of DJI");
+        check(watch.Observe(connected with {Mouse=99,Keyboard=100,MicState=Link.DriverMissing})==(false,false,true),
+            "a change of DJI driver state is detected even when the instance stayed connected");
+        check(Hid.KeyboardOpens==0 && Hid.KeyboardWrites==0,"USB detection does not query keyboard battery");
+    }
+
+    static void TestChargeAlerts(Action<bool,string> check,Reading mouse,Reading keyboard)
+    {
+        var alerts=new ChargeAlerts();
+        var full=keyboard with {Percent=100,Charging=true};
+        var almost=full with {Percent=99};
+        check(!alerts.Observe(full) && !alerts.Observe(almost) && !alerts.Observe(full),
+            "no full notification at startup or on 100/99/100 jitter");
+        check(!alerts.Observe(almost with {Charging=false}) && !alerts.Observe(almost) &&
+            !alerts.Observe(almost with {Link=Link.Stale}) && alerts.Observe(full) && !alerts.Observe(full),
+            "one full notification per charging session across an unanswered query");
+        check(!alerts.Observe(mouse with {Charging=true}) && alerts.Observe(mouse with {Percent=100,Charging=false}),
+            "different devices charge independently and some turn charging off at full");
+        alerts.Forget(full.Id);
+        check(!alerts.Observe(almost) && !alerts.Observe(almost with {Link=Link.Offline}) && !alerts.Observe(full),
+            "disconnect ends the charge session");
+        alerts.Forget(full.Id);
+        check(!alerts.Observe(almost) && !alerts.Observe(full with {Gauge=1}) &&
+              !alerts.Observe(full with {Charging=null}),"estimated levels and missing charging state never notify");
+        var p=new Preferences();
+        check(p.NotifyWhenFull,"full alerts default on for existing installations");
+        p.NotifyWhenFull=false;
+        Local.Save("charge.json",p);
+        check(!Local.Load<Preferences>("charge.json").NotifyWhenFull,"full alert preference survives restart");
+    }
+
+    static void TestReleases(Action<bool,string> check)
+    {
+        var release=ReleaseInfo.Parse("""{"tag_name":"v1.10.0","assets":[{"name":"Wick-1.10.0-win-x64.zip","browser_download_url":"https://invalid.example/"}]}""");
+        check(release.Version>new Version(1,9,9) && release.Download==ReleaseInfo.Project+"/releases/download/v1.10.0/Wick-1.10.0-win-x64.zip",
+            "numeric version comparison and same-project Windows asset");
+        var source=ReleaseInfo.Parse("""{"tag_name":"1.2.3","assets":[]}""");
+        check(source.Version==new Version(1,2,3) && source.Download==source.Notes,
+            "no Windows ZIP leads to release notes instead of a guessed download");
+        foreach(string tag in new[]{"v2.0.0-beta","../other","1.2.3.4","v0.0.0/other",""})
+        {
+            try{ReleaseInfo.Parse(System.Text.Json.JsonSerializer.Serialize(new{tag_name=tag}));check(false,"invalid tag accepted");}
+            catch(System.Text.Json.JsonException){check(true,"reject invalid release tag "+tag);}
+        }
+        foreach(string flag in new[]{"draft","prerelease"})
+        {
+            try{ReleaseInfo.Parse("{\"tag_name\":\"v1.2.3\",\""+flag+"\":true}");check(false,"unstable release accepted");}
+            catch(System.Text.Json.JsonException){check(true,"ignore "+flag+" releases");}
+        }
+    }
+
+    // PerformClick alone skips the mouse path that asks the submenu to close
+    // before Click is dispatched. Replay that sequence without showing UI.
+    sealed class AboutMenuProbe : ToolStripDropDownMenu
+    {
+        internal bool WouldClose(MenuCommand command,ToolStripDropDownCloseReason reason=ToolStripDropDownCloseReason.ItemClicked)
+        {
+            OnItemClicked(new(command));
+            var e=new ToolStripDropDownClosingEventArgs(reason);
+            OnClosing(e);
+            return !e.Cancel;
+        }
+    }
+    static void TestAboutMenu(Action<bool,string> check)
+    {
+        int calls=0;
+        var result=new ReleaseInfo(ReleaseInfo.Current,"v"+ReleaseInfo.Current,true);
+        var about=new AboutMenu(_=>{calls++;return Task.FromResult(result);},CancellationToken.None);
+        using var menu=new AboutMenuProbe();
+        using var root=about.Build(menu);
+        static MenuCommand Find(MenuCommand parent,string text)=>parent.DropDownItems.OfType<MenuCommand>().Single(i=>i.Label==text);
+        var command=Find(root,"检查更新");
+        var download=Find(root,"下载新版");
+        check(root.HasDropDownItems && root.Value=="v"+ReleaseInfo.Current && command.KeepOpen &&
+            !download.Available && calls==0,"About is a local submenu with no background update check");
+        check(!menu.WouldClose(command) && !menu.WouldClose(command),
+            "mouse selection keeps the About submenu visible before the check click is delivered");
+        check(menu.WouldClose(Find(root,"项目主页")) && menu.WouldClose(command,ToolStripDropDownCloseReason.AppClicked),
+            "regular links and outside clicks still dismiss the About submenu");
+        command.PerformClick();
+        check(calls==1 && command.Value=="已是最新版本" && !download.Available,"current release shows inline without a redundant download");
+        result=new(new Version(0,0,1),"v0.0.1",true);
+        command.PerformClick();
+        check(command.Value=="已是最新版本" && Find(root,"更新说明").Value==result.Tag && !download.Available,
+            "a newer local build is up to date, keeps the public tag and never offers a downgrade");
+        result=new(new Version(999,0,0),"v999.0.0",false);
+        command.PerformClick();
+        check(command.Value=="发现新版" && !download.Available && Find(root,"更新说明").Value==result.Tag,
+            "new source-only release offers notes without a broken asset");
+        result=result with {HasZip=true};
+        command.PerformClick();
+        using var reopened=about.Build();
+        check(calls==4 && download.Available && Find(reopened,"下载新版").Value==result.Tag &&
+            Find(reopened,"下载新版").Available,"a newer portable package remains available on reopening without another request");
+    }
+
+    static void TestDeviceRemovals(Action<bool,string> check,Reading mouse,Reading keyboard,Reading offline)
+    {
+        var now=offline.Time;
+        var live=offline with {Link=Link.Live,Percent=62};
+        var prefs=new Preferences();
+        prefs.Names[live.Id]="耳机";
+        prefs.Hidden.Add(live.Id);
+        prefs.RefreshIntervals[live.Id]=1800;
+        var removed=new DeviceRemovals(prefs);
+        var oldScan=removed.BeginDiscovery();
+        removed.Remove(offline,now);
+        check(!removed.Discover(true,true,[live],oldScan) && removed.Contains(live.Id),
+            "an earlier scan cannot undo a later deletion");
+        check(!removed.Discover(true,true,[offline,live with {Id="bt-other"}],removed.BeginDiscovery()) &&
+            removed.Contains(live.Id) && !removed.Contains("bt-other"),"cached offline device stays removed, same-name devices are independent");
+        Local.Save("removed.json",prefs);
+        prefs=Local.Load<Preferences>("removed.json");
+        removed=new DeviceRemovals(prefs);
+        check(removed.Contains(live.Id) && removed.Discover(true,true,[live],removed.BeginDiscovery()) &&
+            !removed.Contains(live.Id) && prefs.Name(live)=="耳机" && prefs.RefreshSeconds(live.Id)==1800 && prefs.Hidden.Contains(live.Id),
+            "after restart only a real connection restores an offline device and keeps preferences");
+        removed.Remove(live,now);
+        removed.Remove(keyboard with {Link=Link.Paused},now);
+        removed.Remove(mouse,now);
+        check(!removed.Discover(true,true,[live],removed.BeginDiscovery()) && prefs.Removed.Count==3,
+            "a refresh of the same connection never revives deleted devices");
+        check(removed.Discover(true,false,[offline],removed.BeginDiscovery()) && prefs.Removed.Count==3 &&
+            !removed.Discover(true,false,[],removed.BeginDiscovery()),"record disconnections once without displaying offline rows");
+        check(removed.Discover(true,true,[live],removed.BeginDiscovery()) && prefs.Removed.Count==1 && removed.Contains(mouse.Id),
+            "keyboard and Bluetooth reconnect independently of the removed mouse");
+        var arrivals=removed.BeginDiscovery();
+        arrivals[mouse.Id]=now.ToFileTime();
+        check(!removed.Discover(false,true,[],arrivals) && prefs.Removed[mouse.Id]!=0,
+            "unavailable HID collection cannot rearm a still-connected receiver");
+        check(!removed.Discover(true,true,[],arrivals),"same receiver arrival does not restore mouse");
+        arrivals[mouse.Id]++;
+        check(removed.Discover(true,true,[],arrivals) && !removed.Contains(mouse.Id),
+            "a newer USB arrival between scans restores a receiver");
+        var rx=DjiMic.Receiver(Link.NoTransmitter,now);
+        var tx=new Reading("dji-mini-tx1","TX1",Kind.Microphone,"2.4 GHz",85,false,Link.Live,now);
+        var other=tx with {Id="dji-mini-tx2"};
+        removed.Remove(tx,now);
+        var pending=removed.BeginMicRead();
+        check(pending.Length==1 && removed.BeginDiscovery().Count==0 && !removed.Microphones(pending,[rx with {Link=Link.Busy}],0) &&
+            !removed.Microphones(pending,[tx,other],0) && removed.Contains(tx.Id) && !removed.Contains(other.Id),
+            "a receiver timeout is not a TX reconnect and TX2 stays visible");
+        check(removed.Microphones(pending,[other],0) && removed.Contains(tx.Id) &&
+            removed.Microphones(pending,[tx,other],0) && !removed.Contains(tx.Id),"TX1 returns after leaving a valid report");
+        removed.Remove(rx,now);
+        pending=removed.BeginMicRead();
+        check(!removed.Microphones(pending,[tx],0) && !removed.Microphones(pending,[rx],0) &&
+            removed.Microphones(pending,[],0) && removed.Microphones(pending,[rx],0) && removed.BeginMicRead().Length==0,
+            "receiver removal survives transmitter changes until USB reconnects");
     }
 
     static void TestKeyboardQuery(Action<bool,string> check,byte[] key)
@@ -419,12 +655,12 @@ static class Tests
     {
         var clock=new RowRefresh();
         long at=50000;
-        int opens=0,requests=0;
+        int opens=0,requests=0,options=-1;
         string last="";
         using var panel=new Popup {
             Prefs=new(),Palette=new Ink(false),Rows=[mouse,keyboard],Selected=mouse.Id,Refreshes=clock,
             Details=_=>opens++,UpdateNow=()=>throw new Exception("global refresh"),
-            EnableMic=()=>throw new Exception(),Options=_=>throw new Exception(),
+            EnableMic=()=>throw new Exception(),Options=i=>options=i,
             RefreshDevice=r=>{
                 if(!clock.Click(r.Id,at))return;
                 requests++;
@@ -438,6 +674,12 @@ static class Tests
             return new(rect.Left+15,rect.Top+15);
         }
         Point key=Center(false,1);
+        var body=new Point(100,key.Y);
+        panel.ExerciseClick(body,()=>panel.Rows.Reverse(),MouseButtons.Right);
+        check(options==-1,"a reordered list cannot open the wrong deletion menu");
+        panel.Rows.Reverse();
+        panel.ExerciseClick(body,button:MouseButtons.Right);
+        check(options==1,"right click opens menu for the intended row");
         panel.ExerciseClick(key,()=>panel.Rows.Reverse());
         check(requests==0 && opens==0,"row reorder during press cannot target a different receiver");
         panel.Rows.Reverse();

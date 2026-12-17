@@ -22,6 +22,20 @@ static class Pnp
         return CM_Get_DevNode_PropertyW(dev,ref key,out _,buf,ref n,0)==0 && n>0 ? buf[..n]:null;
     }
 
+    // DEVPKEY_Device_LastArrivalDate is a FILETIME. It also catches a fast
+    // unplug/replug between two scans, including while Wick wasn't running.
+    public static long LastArrival(uint dev)=>
+        Read(dev,"83DA6326-97A6-4088-9453-A1923F573B29",102) is {Length:8} data?BitConverter.ToInt64(data):0;
+
+    public static long UsbArrival(string hardware,string[]? devices=null)
+    {
+        long latest=0;
+        foreach(string path in devices??Present("USB"))
+            if(path.StartsWith(hardware+@"\",StringComparison.OrdinalIgnoreCase) && CM_Locate_DevNodeW(out uint dev,path,0)==0)
+                latest=Math.Max(latest,LastArrival(dev));
+        return latest;
+    }
+
     public static string[] Present(string bus)
     {
         const uint presentEnumerator=0x101;

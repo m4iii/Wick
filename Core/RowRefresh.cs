@@ -62,5 +62,9 @@ sealed class RowRefresh
         Start(id,new(now));
         return true;
     }
-    internal void Finish(string id)=>entries[id].ManualPending=false;
+    internal void Forget(string id)=>entries.Remove(id);
+    internal void Finish(string id)
+    {
+        if(entries.TryGetValue(id,out var entry))entry.ManualPending=false;
+    }
 }

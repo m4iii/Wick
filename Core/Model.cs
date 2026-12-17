@@ -54,6 +54,8 @@ class Track
     public Reading? Last { get; set; }
     public List<Sample> Samples { get; set; } = [];
     public bool Warned { get; set; }
+    // Reading and Sample are immutable. Copy the list before handing it off.
+    public Track Snapshot()=>new(){Last=Last,Samples=[..Samples],Warned=Warned};
     public Reading Accept(Reading r)
     {
         if (!r.Fresh)
@@ -111,11 +113,24 @@ class Preferences
     public Dictionary<string,int> RefreshIntervals { get; set; } = [];
     public int RefreshSeconds(string id)=>Math.Clamp(RefreshIntervals.GetValueOrDefault(id,IntervalSeconds),15,3600);
     public int Threshold { get; set; } = 15;
+    public bool NotifyWhenFull { get; set; } = true;
     public int RotationSeconds { get; set; } = 5;
     public bool TrayOnly { get; set; }
     public HashSet<string> Hidden { get; set; } = [];
+    // Separate from the user's permanent taskbar visibility preference.
+    public Dictionary<string,long> Removed { get; set; } = [];
     public Dictionary<string, string> Names { get; set; } = [];
     public Dictionary<string,int> Thresholds { get; set; } = [];
+    public Preferences Snapshot()
+    {
+        var copy=(Preferences)MemberwiseClone();
+        copy.RefreshIntervals=new(RefreshIntervals);
+        copy.Hidden=new(Hidden);
+        copy.Removed=new(Removed);
+        copy.Names=new(Names);
+        copy.Thresholds=new(Thresholds);
+        return copy;
+    }
     public string Name(Reading r) => Names.GetValueOrDefault(r.Id,r.Name);
     public int Limit(Reading r) => Thresholds.GetValueOrDefault(r.Id,Threshold);
     public bool IsLow(Reading r)

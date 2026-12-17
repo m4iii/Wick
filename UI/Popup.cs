@@ -11,6 +11,8 @@ sealed partial class Popup : Form
     public required RowRefresh Refreshes;
     public required Action EnableMic;
     public required Action<int> Options;
+    public event Action? DevicesChanged;
+    public event Action<bool>? SleepChanged;
     public required Preferences Prefs;
     public required Ink Palette;
     public Dictionary<string,Track> Records=[];
@@ -20,7 +22,7 @@ sealed partial class Popup : Form
     public long Opened;
     public bool MenuOpen;
     int hovered=-1,historySlot=-1,offset,capacity=PanelArt.DetailRows;
-    string? pressedRefresh;
+    (MouseButtons Button,int Zone,string? Id)? pressed;
     readonly System.Windows.Forms.Timer animation=new(){Interval=30};
     readonly Dictionary<int,float> angles=[];
     DateTimeOffset ageAt;
@@ -99,7 +101,7 @@ sealed partial class Popup : Form
         anchor=target; Selected=id; Expanded=expanded;
         cover=Rectangle.Empty;
         Opened=Environment.TickCount64;
-        requestedScale=scale; hovered=historySlot=-1; pressedRefresh=null; week=false; offset=0;
+        requestedScale=scale; hovered=historySlot=-1; pressed=null; week=false; offset=0;
         Place();
         if(expanded)Reveal();
         if(!Visible)Show();
@@ -143,6 +145,16 @@ sealed partial class Popup : Form
     public void Reselect(int index)
     {
         if(index>=0 && index<Rows.Count) {Selected=Rows[index].Id;Invalidate();}
+    }
+    internal void FollowStrip(string id)
+    {
+        int index=Rows.FindIndex(r=>r.Id==id);
+        if(index<0)return;
+        Selected=id;
+        hovered=historySlot=-1;
+        pressed=null;
+        if(index<offset || index>=offset+capacity)Reveal();
+        Invalidate();
     }
     Rectangle ButtonBounds(int row)
     {
@@ -202,6 +214,13 @@ sealed partial class Popup : Form
     Reading? RefreshTarget(int z)=>z<=-2?Rows.ElementAtOrDefault(RowIndex(z)):null;
     protected override void WndProc(ref Message m)
     {
+        if(m.Msg==0x219 && m.WParam==7)DevicesChanged?.Invoke(); // WM_DEVICECHANGE, DBT_DEVNODES_CHANGED
+        if(m.Msg==0x218) // WM_POWERBROADCAST
+        {
+            const int suspend=4,resumeCritical=6,resumeUser=7,resumeAutomatic=18;
+            if(m.WParam==suspend)SleepChanged?.Invoke(true);
+            else if(m.WParam is resumeCritical or resumeUser or resumeAutomatic)SleepChanged?.Invoke(false);
+        }
         // The smoke test drives OnMouseDown/Up directly. Isolate that sequence
         // from desktop mouse messages, as for the test taskbar strip.
         if(ExerciseOnly && m.Msg is >=0x200 and <=0x20e)return;
@@ -231,18 +250,19 @@ sealed partial class Popup : Form
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        if(e.Button==MouseButtons.Left)pressedRefresh=RefreshTarget(Zone(e.Location))?.Id;
+        int z=Zone(e.Location);
+        pressed=(e.Button,z,Rows.ElementAtOrDefault(RowIndex(z))?.Id);
     }
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
         int z=Zone(e.Location);
+        // Do not target a different device if rows move between press and release.
+        var down=pressed;
+        pressed=null;
+        if(down!=(e.Button,z,Rows.ElementAtOrDefault(RowIndex(z))?.Id))return;
         if(e.Button==MouseButtons.Right){Options(RowIndex(z));return;}
         if(e.Button!=MouseButtons.Left)return;
-        // A live update may reorder rows while the mouse button is down.
-        var pressed=pressedRefresh;
-        pressedRefresh=null;
-        if(pressed!=RefreshTarget(z)?.Id)return;
         ActivateZone(z);
     }
     internal void ActivateZone(int z)

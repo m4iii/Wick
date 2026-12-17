@@ -14,6 +14,7 @@ static class DjiMic
     const byte BulkIn=0x86;
     public static bool Matches(string id)=>id.StartsWith(Hardware+@"\",StringComparison.OrdinalIgnoreCase);
     public static string[] Connected()=>Pnp.Present("USB").Where(Matches).ToArray();
+    public static long ReceiverArrival(string[]? devices=null)=>Pnp.UsbArrival(Hardware,devices);
     public static bool VendorInterface(uint dev)
     {
         bool Includes(uint index,string value)=>Encoding.Unicode.GetString(Pnp.Read(dev,DeviceProperties,index)??[])

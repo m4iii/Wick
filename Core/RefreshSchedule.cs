@@ -9,6 +9,12 @@ sealed class RefreshSchedule(Preferences prefs,RowRefresh clicks)
     readonly Dictionary<string,long> completed=[];
     public void Finish(string id,long now)=>completed[id]=now;
     public void Forget(string id)=>completed.Remove(id);
+    public void AfterResume()
+    {
+        // Make safe sources due without resetting keyboard timing or manual locks.
+        foreach(var id in completed.Keys.ToArray())
+            if(id!=Radio.KeyboardId)completed.Remove(id);
+    }
 
     public long Next(string id,int keyboardMisses=0)
     {

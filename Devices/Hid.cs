@@ -70,8 +70,11 @@ sealed class Hid : IDisposable
         }
         finally { HidD_FreePreparsedData(data); }
     }
-    const string KeyboardPrefix=@"\\?\hid#vid_320f&pid_5088&";
-    const string MousePrefix=@"\\?\hid#vid_373b&pid_10c9&";
+    const string KeyboardHardware="VID_320F&PID_5088",MouseHardware="VID_373B&PID_10C9";
+    const string KeyboardPrefix=@"\\?\hid#"+KeyboardHardware+"&";
+    const string MousePrefix=@"\\?\hid#"+MouseHardware+"&";
+    internal static long ReceiverArrival(bool mouse,string[]? devices=null)=>
+        Pnp.UsbArrival(@"USB\"+(mouse?MouseHardware:KeyboardHardware),devices);
     static string[] Paths()
     {
         HidD_GetHidGuid(out Guid id);

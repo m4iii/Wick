@@ -9,10 +9,20 @@ sealed class MenuCommand(string label,string glyph,string? value,bool toggle) :
     ToolStripMenuItem(label.Replace("&","&&"))
 {
     internal readonly string Label=label, Glyph=glyph;
-    internal readonly string? Value=value;
+    internal string? Value {get;private set;}=value;
     internal readonly bool Toggle=toggle;
     internal Reading? Device;
     internal bool Low;
+    internal bool KeepOpen;
+    internal float? RefreshAngle;
+    protected override bool DismissWhenClicked=>!KeepOpen && base.DismissWhenClicked;
+    internal void SetValue(string? value)
+    {
+        Value=value;
+        AccessibleName=value==null?Label:Label+" "+value;
+        if(SystemInformation.HighContrast)Text=AccessibleName.Replace("&","&&");
+        Invalidate();
+    }
     protected override void OnPaint(PaintEventArgs e)
     {
         if(Owner?.Renderer is FluentMenu theme)theme.PaintCommand(e.Graphics,this);
@@ -107,7 +117,7 @@ sealed class FluentMenu : ToolStripRenderer, IDisposable
                 cmd.MouseLeave+=(_,_)=>{if(pending==cmd)CancelSwitch();};
             }
             int label=Measure(cmd.Label,body);
-            int value=cmd.Value==null?0:Math.Min(Px(108),Measure(cmd.Value,small))+Px(16);
+            int value=cmd.KeepOpen?Px(124):cmd.Value==null?0:Math.Min(Px(108),Measure(cmd.Value,small))+Px(16);
             int tail=cmd.Device!=null?Px(110):cmd.Toggle?Px(64):cmd.HasDropDownItems?Px(42):Px(20);
             width=Math.Max(width,Math.Min(Px(360),Px(42)+label+value+tail));
             if(cmd.HasDropDownItems && cmd.DropDown is ToolStripDropDownMenu child)Style(child,false);
@@ -171,7 +181,9 @@ sealed class FluentMenu : ToolStripRenderer, IDisposable
             Draw(d.State,small,muted,left,Px(25),end,h-Px(3));
             return;
         }
-        if(item.Glyph.Length!=0 || item.Checked)
+        if(item.RefreshAngle is float angle)
+            Ink.Glyph(g,"Refresh",accent,Px(13),mid-Px(10),Px(20),angle);
+        else if(item.Glyph.Length!=0 || item.Checked)
             Draw(item.Glyph.Length==0?"\uE73E":item.Glyph,symbol,item.Glyph.Length==0?accent:text,
                 Px(10),0,Px(36),h,TextFormatFlags.HorizontalCenter);
         if(item.Toggle)
